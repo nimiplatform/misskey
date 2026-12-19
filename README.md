@@ -1,29 +1,32 @@
-# Misskey (Nimi Local-First Fediverse Studio)
+# Misskey — Real Fediverse Companion (Nimi Desktop)
 
-A fast, self-contained, local-first Fediverse social studio adapted from [Misskey](https://github.com/misskey-dev/misskey) for Nimi (`managed-web` + `web`).
+A native Electron desktop companion for your own [Misskey](https://github.com/misskey-dev/misskey), Sharkey, or Firefish-compatible Fediverse instance over the official Misskey RPC-style REST API (`/api/*`, Bearer token auth).
 
 - **Upstream Repository**: `https://github.com/misskey-dev/misskey`
 - **Upstream Baseline Commit**: `89f86ab` (`2026.12.1-beta.0`)
 - **License**: GNU Affero General Public License v3.0 ([LICENSE](./LICENSE))
 
-## Features
+## Architecture
 
-- **MFM Parser & Renderer**: Bold, italic, strikethrough, inline & fenced code, blockquotes, clickable hashtags, `@mentions`, interactive `?<spoilers>?`, and MFM functions (`$[fg.color=...]`, `$[bg.color=...]`, `$[jelly]`, `$[shake]`, `$[sparkle]`, `$[blur]`).
-- **Multi-Tab Fediverse Studio**: `Home`, `Antennas`, `Clips`, and `Scheduled & Drafts` with Misskey's signature neon-lime (`#86b300` / `#9cc900`) translucent card aesthetic and `surface_tone: auto`.
-- **Interactive Composer**: MFM quick-insert bar, Content Warning (CW), visibility selector, poll builder, media caption cards, and Save Draft / Schedule / Publish.
-- **Offline Portability**: ActivityPub-compatible JSON (`OrderedCollection`) and Markdown Archive export/import backed by `localStorage`.
-- **Non-Intrusive Nimi v2 Integration**: Empty sibling `<nimi-shell>`, on-demand **AI Fediverse Studio** drawer (`fediverse_copilot` text slot), passive lifecycle state retention, and `io.github.nimiplatform.misskey.notes.v1` cross-app provider (`notes.list`, `notes.create_draft`).
+- **Zero Fake Simulators**: Connects directly to the user's own `https://` or LAN `http://` Misskey instance. No bundled PostgreSQL/Redis server and no fake demo timelines.
+- **Scoped Main-Process Proxy (`src-electron/misskey-proxy.ts`)**:
+  - Persists instance config and encrypted Bearer token (`safeStorage` when available, `0600` fallback) under `userData/misskey-companion/`.
+  - Strictly enforces a single-origin allowlist (`403` for unconfigured hosts, cloud metadata, and link-local addresses).
+  - Injects `Authorization: Bearer <token>` only in main process, strips credentials on bodyless cross-origin redirects, and fails closed (`403`, 0 bytes forwarded) on cross-origin redirects carrying a request body.
+- **Official Misskey `/api/*` Endpoints**: `/api/meta`, `/api/i`, `/api/notes/timeline`, `/api/notes/local-timeline`, `/api/notes/search`, `/api/notes/create`, `/api/notes/reactions/create`, `/api/notes/reactions/delete`, and `/api/i/notifications`.
+- **Non-Intrusive Nimi v2 Integration**:
+  - Empty sibling `<nimi-shell app-id="io.github.nimiplatform.misskey"></nimi-shell>` outside `#root`.
+  - On-demand **Fediverse Copilot** (`Alt+M`, `composer` / `text.generate` slot) for grounded timeline digests, thread summaries, and note/reply drafting respecting `maxNoteTextLength` (populates composer for explicit user review; never auto-publishes).
+  - Cross-app provider `io.github.nimiplatform.misskey.fediverse.v1` (`fediverse.list_timeline`, `fediverse.search_notes`, `fediverse.create_draft`).
 
-## Development
+## Development & Verification
 
 ```bash
 pnpm install
-pnpm exec nimi-app sync
-pnpm run dev:web        # Dev server at http://127.0.0.1:4489
 pnpm run typecheck
-pnpm test
+pnpm run test:app
 pnpm run build
-pnpm run build:web
-pnpm exec nimi-app check --json
-pnpm exec nimi-app pack --target desktop-universal --json
+pnpm run build:electron
+pnpm exec nimi-app sync
+pnpm exec nimi-app check
 ```

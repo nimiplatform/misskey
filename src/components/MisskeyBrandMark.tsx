@@ -1,5 +1,3 @@
-import React from 'react';
-
 export function MisskeyBrandMark({ size = 34 }: { readonly size?: number }) {
   return (
     <svg

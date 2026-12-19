@@ -4,50 +4,54 @@ profile: standalone
 app_id: io.github.nimiplatform.misskey
 public_slug: misskey
 carriers:
-  - managed-web
-  - web
-routing_mode: spa
+  - native
 surface_tone: auto
 access_mode: guest-preview
 locales:
   en:
     display_name: Misskey
-    summary: Local-first Fediverse studio with a real MFM parser and renderer, interactive polls, emoji reactions, keyword Antennas, Clip folders, ActivityPub JSON and Markdown archives, an on-demand AI Fediverse Studio, and cross-app notes integration.
+    summary: Real Misskey Fediverse Companion for Desktop connecting directly to your Misskey, Sharkey, or Firefish instance via /api/* Bearer auth, with scoped proxying, Home/Local timelines, Notifications, Search, Note publishing, and Fediverse Copilot.
   zh:
-    display_name: Misskey 联邦社交工作室
-    summary: 本地优先的 Misskey 联邦社交工作室，支持 MFM 富文本解析与动效渲染、互动投票、自定义表情回应、关键词 Antenna 天线流、Clip 剪藏夹、ActivityPub JSON/Markdown 离线归档、按需 AI 联邦创作台及跨应用笔记集成。
+    display_name: Misskey 联邦伴侣
+    summary: 原生桌面版 Misskey 联邦伴侣，通过官方 /api/* REST API 与 Bearer 令牌直连您自己的 Misskey、Sharkey 或 Firefish 实例，支持受控主进程代理、主页与本地时间线、通知、搜索、笔记发布及按需 AI 联邦助手。
 app_access:
   - runtime.consume
   - integration.provide
 ai_slots:
-  - slot_id: fediverse_copilot
+  - slot_id: composer
     capability_contract: text.generate
-    label: AI Fediverse Studio
-    description: On-demand AI Note and Thread Assistant that drafts expressive MFM notes with optional content warnings, hashtags, and suggested reactions, and generates grounded Timeline Digests.
+    label: Fediverse Copilot
+    description: Grounded timeline catch-up digests, thread summaries, and note/reply drafting respecting your instance's maxNoteTextLength (staged for user review; never auto-published).
     required: true
-remote_access:
-  mode: direct
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (misskey-companion/connection.json)
+      purpose: Stores your configured Misskey instance URL, instance metadata (version, maxNoteTextLength), verified account summary, and API Bearer token (encrypted with Electron safeStorage when available, or owner-only 0600 file fallback) used solely by the scoped main-process proxy
+      expected_size_band: Under 64 KiB
+    - path_pattern: Electron userData within the Nimi host profile (misskey-companion/proxy-allowlist.json)
+      purpose: Machine-local allowlist restricting the main-process Misskey proxy strictly to your configured HTTP/HTTPS Misskey server origin
+      expected_size_band: Under 64 KiB
+    - path_pattern: Electron userData within the Nimi host profile (misskey-companion/drafts.json)
+      purpose: Stores locally staged note drafts saved by you or created via the fediverse.create_draft cross-app integration before explicit user review and publishing
+      expected_size_band: Under 1 MiB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4489
-  web:
-    command: pnpm run dev:web
-    local_port: 4489
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/misskey-nimi-shell-win32-x64
+      runtime_entry: payload/misskey-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/misskey-nimi-shell-darwin-arm64
+      runtime_entry: payload/misskey-nimi-shell.app/Contents/MacOS/misskey-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []
@@ -58,16 +62,16 @@ safety_profile:
     subject_notice: not-applicable
     outputs:
       - modality: text
-        exposure: exportable
-        publication_control: not-applicable
+        exposure: publishable
+        publication_control: user-confirmed
         in_product_notice: present
         export_visible_marking: absent
         machine_readable_marking: absent
   data_practices:
-    publisher_direct_external_network: false
+    publisher_direct_external_network: true
     telemetry: []
-    third_party_account: none
-    user_content_sharing: none
+    third_party_account: required
+    user_content_sharing: public
     commercial_features: []
     sensitive_data_categories: []
   high_impact_decision_uses: []

@@ -1,30 +1,51 @@
-# Misskey
+# Misskey — Real Fediverse Companion
 
-A joyful, local-first Fediverse social studio adapted from Misskey—draft expressive Misskey Flavored Markup (MFM) notes, run interactive polls, react with custom emoji, filter live keyword Antennas, organize Clip folders, and export ActivityPub-compatible archives right on your device with zero login wall.
+Misskey is a native desktop companion for your own [Misskey](https://misskey-hub.net) (or Sharkey / Firefish-compatible) Fediverse instance. Connect directly to a remote (`https://`) or LAN (`http://`) server using an official Misskey API Bearer token (`/api/*`) to read your live **Home** and **Local** timelines, check **Notifications**, search notes on the server, publish notes with visibility scopes and Content Warnings (CW), send real emoji reactions, invoke an on-demand **Fediverse Copilot** (`Alt+M`), and expose live Fediverse access to other local Nimi apps.
 
-## What you can do today
+This app is a **companion client** — it does not bundle PostgreSQL, Redis, or a Misskey server, and it includes zero fake demo timelines or mock accounts.
 
-- **Browse & Compose on the MFM Timeline**: Start directly in a preloaded 10-note Fediverse studio spanning **Home**, **Antennas**, **Clips**, and **Scheduled & Drafts**. Compose notes with rich MFM quick-insert controls (`**bold**`, `*italic*`, `` `code` ``, `?<spoiler>?`, `$[fg.color=86b300 ...]`, `$[jelly ...]`, `$[shake ...]`, `$[sparkle ...]`), Content Warnings (CW), visibility scopes (`Public`, `Home`, `Followers`, `Specified`), interactive single- or multi-choice polls, media caption cards, and draft or scheduled saves.
-- **React & Interact Live**: Toggle custom emoji reactions with live counts, expand or collapse Content Warning panels, reveal inline spoilers, vote in interactive polls, renote posts, and click any `#hashtag` to filter the feed.
-- **Curate Antennas & Clips**: Create custom **Antennas** with include and exclude keywords that automatically filter matching timeline notes, and organize favorite posts into color-coded **Clip** folders.
-- **Export & Import Open Archives**: Export your local notes, Antennas, and Clips as an **ActivityPub-compatible JSON** (`OrderedCollection`) bundle or a human-readable **Markdown Archive**, and re-import JSON or Markdown archives cleanly with automatic deduplication.
-- **Draft & Summarize with AI Fediverse Studio (`fediverse_copilot`)**: Open the on-demand **AI Studio** drawer whenever you want help drafting an expressive MFM note or short thread (with optional CW, hashtags, and suggested reactions) or generating a grounded **Timeline Digest** from your active feed or Antenna—then publish directly to your timeline in one click.
-- **Provide Cross-App Notes Access (`io.github.nimiplatform.misskey.notes.v1`)**: When explicitly permitted in Nimi Home Integrations, other local Nimi apps can list notes (`notes.list`) and create local note drafts (`notes.create_draft`) without leaving your workspace.
+## First Steps
 
-## Setup and sign-in
+1. **Generate a Misskey API token** — Sign in to your Misskey, Sharkey, or Firefish instance in a web browser, open **Settings → API → Generate access token**, and grant permissions for viewing account info, reading timelines/notifications, creating notes, and creating reactions.
+2. **Connect your instance** — Launch Misskey in Nimi, enter your instance URL (for example `https://misskey.io` or `http://192.168.1.20:3000`) and your API token, then click **Test Connection** to verify `POST /api/meta` (instance version and `maxNoteTextLength`) and `POST /api/i` (your authenticated account) before clicking **Connect**.
+3. **Read, react, search, and publish** — Browse your live **Home Timeline** (`POST /api/notes/timeline`) and **Local Timeline** (`POST /api/notes/local-timeline`) with real Misskey Flavored Markup (MFM) rendering, check **Notifications** (`POST /api/i/notifications`), run server **Search** (`POST /api/notes/search`), add emoji reactions (`POST /api/notes/reactions/create`), and publish notes (`POST /api/notes/create`) with visibility controls (`public`, `home`, `followers`, `specified`), optional Content Warnings (CW), and replies.
+4. **Disconnect or switch instances anytime** — Use **Switch Instance** or **Disconnect** in the sidebar to clear your saved token and proxy allowlist on this PC.
 
-- No sign-in, Fediverse instance account, PostgreSQL server, or Nimi PC connection is required to browse notes, render MFM, vote in polls, react with emoji, manage Antennas and Clips, compose drafts, or export and import archives.
-- Connecting to Nimi PC is requested only on demand when you run an action inside the **AI Studio** drawer (`fediverse_copilot` slot). Model selection is managed inside the drawer or Nimi Center.
+## On-Demand Fediverse Copilot (Nimi Runtime)
 
-## Data and storage
+Press **`Alt+M`** or click **Fediverse Copilot** in the toolbar whenever you want on-demand AI assistance grounded in the real notes loaded from your connected Misskey instance:
 
-- All notes, drafts, scheduled entries, poll votes, emoji reactions, Antennas, and Clip folders are stored locally in browser `localStorage` on your device.
-- Misskey makes no direct external network requests and collects no telemetry or third-party analytics.
-- When you invoke **AI Studio**, only your prompt brief (or the active timeline notes for Timeline Digest) is sent to the model configured for `fediverse_copilot` in Nimi Runtime.
-- Export periodic ActivityPub JSON or Markdown backups from the **Archive & Portability** panel to keep portable copies of your work.
+- **Timeline Catch-Up Digest** — Summarizes the active Home, Local, or Search timeline citing actual authors and topics without inventing posts.
+- **Thread Summary** — Distills a selected note and its reply/renote context into concise takeaways and open questions.
+- **Note & Reply Drafting** — Drafts notes or replies strictly respecting your connected instance's real `maxNoteTextLength` (read from `POST /api/meta`), with optional Content Warnings and visibility suggestions. Clicking **Load into Composer** stages the draft in the composer for your explicit review and editing — **AI never auto-publishes notes to your Fediverse instance without your click on Publish Note**.
 
-## Limits and help
+Reading timelines, checking notifications, searching, reacting, and publishing notes all work directly with your Misskey instance without Nimi sign-in. Connecting Nimi Runtime is only requested on demand when you invoke **Fediverse Copilot** (`composer` slot) or register cross-app integrations.
 
-- This local-first adaptation focuses on note authoring, MFM rendering, polls, reactions, Antennas, Clips, offline ActivityPub JSON/Markdown portability, and on-demand AI assistance; upstream PostgreSQL, Redis, live ActivityPub HTTP federation delivery, and multi-user server administration are not bundled.
-- AI-generated notes, threads, and timeline digests are drafts for your review before posting or exporting.
-- Adapted from the AGPL-3.0-licensed [Misskey](https://github.com/misskey-dev/misskey) project by syuilo and contributors. Report Nimi adaptation issues at [nimiplatform/misskey](https://github.com/nimiplatform/misskey/issues).
+## Cross-App Fediverse Integration
+
+When connected to Nimi Runtime, Misskey registers `io.github.nimiplatform.misskey.fediverse.v1` backed live by your connected Misskey instance:
+
+- `fediverse.list_timeline` (`read`): reads live Home (`POST /api/notes/timeline`) or Local (`POST /api/notes/local-timeline`) timeline notes from your connected instance.
+- `fediverse.search_notes` (`read`): runs server-side note search (`POST /api/notes/search`) on your connected instance.
+- `fediverse.create_draft` (`write`): stages a local note draft in `userData/misskey-companion/drafts.json` respecting your instance's `maxNoteTextLength` **without** auto-publishing to the remote Fediverse network. Staged drafts appear in the **Staged Drafts** tab for your review before publishing.
+
+All operations fail closed (`MISSKEY_NOT_CONNECTED`) when no Misskey instance is connected or when invalid inputs are supplied, and they never expose your API token.
+
+## Data Handling & Security
+
+- **Scoped Main-Process Proxy** — All Misskey `/api/*` requests flow through an Electron main-process proxy strictly restricted to your configured instance origin (`403` for any unconfigured host, cloud metadata address, or link-local endpoint). The proxy injects `Authorization: Bearer <token>` exclusively inside the main process, strips `Authorization` and `Cookie` headers on bodyless cross-origin redirects, and fails closed (`403`, 0 bytes forwarded) on cross-origin redirects carrying a request body.
+- **Local Storage on This PC** — Your instance URL, instance metadata, verified account summary, allowlist, staged drafts, and API token are stored strictly inside the Nimi Host profile under `userData/misskey-companion/` (`connection.json`, `proxy-allowlist.json`, and `drafts.json`), with the API token encrypted via OS `safeStorage` when available or owner-only (`0600`) file permissions.
+- **Zero Publisher Telemetry** — This companion connects solely to the Misskey-compatible instance you configure and collects no analytics, ads, or crash telemetry.
+
+## Limitations
+
+- Requires an existing account and API access token on a reachable Misskey (v13.13+ / v2024+ / v2025+ / v2026+), Sharkey, or Firefish-compatible instance supporting Bearer token auth on `/api/*`.
+- Drive file uploads, instance moderation, and server administration should be performed in your instance's web interface.
+- Notes you explicitly publish to your Misskey instance follow the visibility and federation rules of that server (including `public` federation across the Fediverse).
+- **Fediverse Copilot** requires a text-generation model configured for the `composer` slot in Nimi Runtime.
+
+## Help & Upstream Project
+
+- Misskey Nimi companion issues & support: https://github.com/nimiplatform/misskey/issues
+- Upstream Misskey project (AGPL-3.0 License): https://github.com/misskey-dev/misskey
+- Misskey Hub documentation: https://misskey-hub.net/en/docs/api/

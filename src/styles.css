@@ -14,6 +14,7 @@
   --mk-hashtag-soft: rgba(232, 114, 52, 0.11);
   --mk-link: #298fa8;
   --mk-love: #dd2e44;
+  --mk-love-soft: rgba(221, 46, 68, 0.12);
   --mk-warn: #b4690e;
   --mk-warn-soft: rgba(236, 182, 55, 0.16);
 
@@ -52,6 +53,7 @@
   --mk-hashtag-soft: rgba(255, 145, 86, 0.15);
   --mk-link: #56c2dc;
   --mk-love: #fb5b6f;
+  --mk-love-soft: rgba(251, 91, 111, 0.16);
   --mk-warn: #f6c453;
   --mk-warn-soft: rgba(246, 196, 83, 0.16);
 
@@ -234,4 +236,18 @@ body {
   .mk-mfm-rainbow {
     animation: none;
   }
+}
+
+.mk-scrollbar::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.mk-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mk-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--mk-divider);
+  border-radius: 999px;
 }

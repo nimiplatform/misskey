@@ -1,745 +1,869 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Bookmark,
-  Clock,
+  AlertCircle,
+  Bell,
+  FileEdit,
+  Globe,
   Home,
-  Radio,
+  Loader2,
+  LogOut,
+  Moon,
+  RefreshCw,
   Search,
   Sparkles,
-  X,
+  Sun,
+  SwitchCamera,
+  Trash2,
 } from 'lucide-react';
 import {
-  computeTrendingHashtags,
-  createNoteRecord,
-  exportActivityPubArchiveJson,
-  exportMarkdownArchive,
-  filterNotesForStudio,
-  importActivityPubArchiveJson,
-  importMarkdownArchive,
-  toggleNoteClip,
-  toggleNoteReaction,
-  toggleNoteRenote,
-  voteNotePoll,
-} from '@/misskey/engine';
+  createMisskeyClient,
+  type MisskeyMeDetailed,
+  type MisskeyNote,
+  type MisskeyNotification,
+} from '@/api/misskey-client';
+import { ConnectInstanceView } from '@/components/ConnectInstanceView';
+import { FediverseCopilotDrawer } from '@/components/FediverseCopilotDrawer';
+import { LiveNoteCard } from '@/components/LiveNoteCard';
+import { MisskeyBrandMark } from '@/components/MisskeyBrandMark';
 import {
-  loadWorkspaceFromStorage,
-  saveWorkspaceToStorage,
-} from '@/misskey/seed';
-import type {
-  Antenna,
-  ClipFolder,
-  MisskeyNote,
-  MisskeyWorkspaceState,
-  StudioTab,
-  ThemePreference,
-} from '@/misskey/types';
-import {
-  attachPassiveNimiLifecycle,
-  type StreamFediverseTurnOptions,
-  type StreamFediverseTurnResult,
-} from '@/nimi/adapter';
-import { attachMisskeyIntegrationProvider } from '@/nimi/integrations';
-import { AiStudioDrawer, type AiPublishPayload } from '@/components/AiStudioDrawer';
-import { NoteCard } from '@/components/NoteCard';
-import {
-  NoteComposer,
-  type ComposerSubmitPayload,
-} from '@/components/NoteComposer';
-import { PortabilityModal } from '@/components/PortabilityModal';
-import { RightPanel } from '@/components/RightPanel';
-import { StudioSidebar } from '@/components/StudioSidebar';
+  NoteComposerBar,
+  type ComposerDraftState,
+} from '@/components/NoteComposerBar';
+import { NotificationsView } from '@/components/NotificationsView';
+import type { CopilotMode, SuggestedNoteDraft } from '@/nimi/fediverse-copilot';
+import { attachPassiveNimiLifecycle } from '@/nimi/runtime';
+import type { MisskeyHostConnectionInfo, MisskeyHostDraft } from '@/nimi-elements';
 
-interface AppProps {
-  readonly streamTurnFn?: (
-    options: StreamFediverseTurnOptions,
-  ) => Promise<StreamFediverseTurnResult>;
+type ActiveTab = 'home' | 'local' | 'notifications' | 'search' | 'drafts';
+
+const EMPTY_COMPOSER: ComposerDraftState = {
+  text: '',
+  cw: '',
+  cwEnabled: false,
+  visibility: 'public',
+  localOnly: false,
+  visibleUserIdsRaw: '',
+  replyToNote: null,
+  fromCopilot: false,
+};
+
+function getInitialTheme(): 'light' | 'dark' {
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
 }
 
-const THEME_STORAGE_KEY = 'misskey-nimi-theme-v1';
+export const App: React.FC = () => {
+  const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
+  const [bootLoading, setBootLoading] = useState(true);
+  const [connection, setConnection] = useState<MisskeyHostConnectionInfo | null>(null);
+  const [switchingInstance, setSwitchingInstance] = useState(false);
 
-function downloadTextFile(filename: string, content: string, mimeType: string): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
+  const [me, setMe] = useState<MisskeyMeDetailed | null>(null);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [homeNotes, setHomeNotes] = useState<MisskeyNote[]>([]);
+  const [localNotes, setLocalNotes] = useState<MisskeyNote[]>([]);
+  const [searchNotes, setSearchNotes] = useState<MisskeyNote[]>([]);
+  const [notifications, setNotifications] = useState<MisskeyNotification[]>([]);
+  const [stagedDrafts, setStagedDrafts] = useState<readonly MisskeyHostDraft[]>([]);
 
-export function App({ streamTurnFn }: AppProps = {}) {
-  const [workspace, setWorkspace] = useState<MisskeyWorkspaceState>(() =>
-    loadWorkspaceFromStorage(),
-  );
-  const [activeTab, setActiveTab] = useState<StudioTab>('home');
-  const [activeAntennaId, setActiveAntennaId] = useState<string | null>(
-    () => workspace.antennas[0]?.id ?? null,
-  );
-  const [activeClipId, setActiveClipId] = useState<string | null>(
-    () => workspace.clips[0]?.id ?? null,
-  );
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeHashtag, setActiveHashtag] = useState<string | null>(null);
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
-  const [portabilityOpen, setPortabilityOpen] = useState(false);
-  const [abortSignalNonce, setAbortSignalNonce] = useState(0);
-  const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
-    if (typeof window === 'undefined') return 'auto';
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return saved === 'light' || saved === 'dark' || saved === 'auto' ? saved : 'auto';
-  });
+  const [submittedQuery, setSubmittedQuery] = useState('');
+  const [feedLoading, setFeedLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
 
-  const workspaceRef = useRef<MisskeyWorkspaceState>(workspace);
-  workspaceRef.current = workspace;
+  const [composer, setComposer] = useState<ComposerDraftState>(EMPTY_COMPOSER);
+  const [publishing, setPublishing] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [actionBanner, setActionBanner] = useState<string | null>(null);
 
-  // Persist workspace to localStorage whenever it changes
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [copilotInitialMode, setCopilotInitialMode] = useState<CopilotMode>('digest');
+  const [copilotFocusedNote, setCopilotFocusedNote] = useState<MisskeyNote | null>(null);
+
+  const client = useMemo(
+    () => (connection ? createMisskeyClient(connection.proxyBaseUrl) : null),
+    [connection],
+  );
+
   useEffect(() => {
-    saveWorkspaceToStorage(workspace);
-  }, [workspace]);
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
 
-  // Apply surface_tone: auto (syncs with OS prefers-color-scheme unless overridden)
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    window.localStorage.setItem(THEME_STORAGE_KEY, themePreference);
-
-    const applyResolvedTheme = (isDark: boolean) => {
-      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
-    };
-
-    if (themePreference === 'dark') {
-      applyResolvedTheme(true);
-      return;
-    }
-    if (themePreference === 'light') {
-      applyResolvedTheme(false);
-      return;
-    }
-
     const media = window.matchMedia?.('(prefers-color-scheme: dark)');
-    applyResolvedTheme(Boolean(media?.matches));
-    const onChange = (event: MediaQueryListEvent) => applyResolvedTheme(event.matches);
-    media?.addEventListener?.('change', onChange);
-    return () => media?.removeEventListener?.('change', onChange);
-  }, [themePreference]);
+    if (!media) return;
+    const onChange = (event: MediaQueryListEvent) => {
+      setTheme(event.matches ? 'dark' : 'light');
+    };
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
 
-  // Passive Nimi v2 lifecycle & cross-app notes.v1 provider
+  // Passively attach Nimi lifecycle listeners (NEVER prompts Nimi sign-in on startup).
   useEffect(() => {
-    const detachLifecycle = attachPassiveNimiLifecycle({
-      onAbortInFlightWork: () => {
-        setAbortSignalNonce((n) => n + 1);
-      },
-      // Local workspace notes, clips, antennas, and drafts are intentionally preserved
-      // across both transient disconnects and sign-out.
-    });
+    return attachPassiveNimiLifecycle();
+  }, []);
 
-    const detachIntegration = attachMisskeyIntegrationProvider({
-      store: {
-        readWorkspace: () => workspaceRef.current,
-        appendNote: (note) => {
-          const next: MisskeyWorkspaceState = {
-            ...workspaceRef.current,
-            notes: [note, ...workspaceRef.current.notes],
-          };
-          workspaceRef.current = next;
-          saveWorkspaceToStorage(next);
-          setWorkspace(next);
-          return next;
-        },
-      },
-    });
+  // Global Alt+M shortcut to open/close Fediverse Copilot drawer on demand.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm') {
+        if (!connection || switchingInstance) return;
+        event.preventDefault();
+        setCopilotOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [connection, switchingInstance]);
 
+  // Restore persisted connection on startup (if previously configured by user).
+  useEffect(() => {
+    let active = true;
+    const loadConnection = async () => {
+      try {
+        const saved = await window.misskeyNimiHost?.getConnection();
+        if (active && saved) {
+          setConnection(saved);
+        }
+      } catch {
+        // Fresh unconfigured state
+      } finally {
+        if (active) setBootLoading(false);
+      }
+    };
+    void loadConnection();
     return () => {
-      detachLifecycle();
-      detachIntegration();
+      active = false;
     };
   }, []);
 
-  const publishedNotes = useMemo(
-    () => workspace.notes.filter((note) => note.status === 'published'),
-    [workspace.notes],
-  );
-  const draftsCount = useMemo(
-    () =>
-      workspace.notes.filter(
-        (note) => note.status === 'draft' || note.status === 'scheduled',
-      ).length,
-    [workspace.notes],
-  );
-  const activeAntenna = useMemo(
-    () =>
-      workspace.antennas.find((ant) => ant.id === activeAntennaId) ??
-      workspace.antennas[0] ??
-      null,
-    [workspace.antennas, activeAntennaId],
-  );
-  const activeClip = useMemo(
-    () =>
-      workspace.clips.find((clip) => clip.id === activeClipId) ??
-      workspace.clips[0] ??
-      null,
-    [workspace.clips, activeClipId],
-  );
-
-  const visibleNotes = useMemo(
-    () =>
-      filterNotesForStudio(workspace.notes, {
-        tab: activeTab,
-        activeAntenna: activeTab === 'antennas' ? activeAntenna : null,
-        activeClipId: activeTab === 'clips' ? activeClip?.id ?? null : null,
-        searchQuery,
-        activeHashtag,
-      }),
-    [
-      workspace.notes,
-      activeTab,
-      activeAntenna,
-      activeClip,
-      searchQuery,
-      activeHashtag,
-    ],
-  );
-
-  const trendingHashtags = useMemo(
-    () => computeTrendingHashtags(workspace.notes, 10),
-    [workspace.notes],
-  );
-
-  const activeScopeLabel = useMemo(() => {
-    if (activeTab === 'antennas' && activeAntenna) {
-      return `Antenna: ${activeAntenna.name}`;
+  const refreshDrafts = useCallback(async () => {
+    if (!window.misskeyNimiHost || !connection) return;
+    try {
+      const list = await window.misskeyNimiHost.listDrafts();
+      setStagedDrafts(list);
+    } catch {
+      // Ignore transient draft read errors
     }
-    if (activeTab === 'clips' && activeClip) {
-      return `Clip: ${activeClip.name}`;
-    }
-    if (activeTab === 'drafts') return 'Scheduled & Drafts';
-    return 'Home Timeline';
-  }, [activeTab, activeAntenna, activeClip]);
+  }, [connection]);
 
-  const handleCreateNote = (payload: ComposerSubmitPayload) => {
-    const newNote = createNoteRecord({
-      author: {
-        handle: workspace.profile.handle,
-        displayName: workspace.profile.displayName,
-        avatarEmoji: workspace.profile.avatarEmoji,
-        avatarBg: workspace.profile.avatarBg,
-        host: workspace.profile.host,
-        isLocal: true,
-        roleBadge: 'Studio',
-      },
-      text: payload.text,
-      cw: payload.cw,
-      visibility: payload.visibility,
-      status: payload.status,
-      scheduledFor: payload.scheduledFor,
-      poll: payload.poll,
-      mediaCard: payload.mediaCard,
-    });
+  const loadActiveView = useCallback(
+    async (tab: ActiveTab, opts?: { readonly queryOverride?: string; readonly append?: boolean }) => {
+      if (!client) return;
+      const append = Boolean(opts?.append);
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setFeedLoading(true);
+      }
+      setFeedError(null);
 
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: [newNote, ...prev.notes],
-    }));
+      try {
+        if (tab === 'home') {
+          const untilId = append && homeNotes.length > 0 ? homeNotes[homeNotes.length - 1]?.id : undefined;
+          const items = await client.getHomeTimeline({ limit: 25, untilId });
+          setHomeNotes((prev) => (append ? mergeNotesById(prev, items) : items));
+        } else if (tab === 'local') {
+          const untilId =
+            append && localNotes.length > 0 ? localNotes[localNotes.length - 1]?.id : undefined;
+          const items = await client.getLocalTimeline({ limit: 25, untilId });
+          setLocalNotes((prev) => (append ? mergeNotesById(prev, items) : items));
+        } else if (tab === 'notifications') {
+          const untilId =
+            append && notifications.length > 0
+              ? notifications[notifications.length - 1]?.id
+              : undefined;
+          const items = await client.getNotifications({ limit: 30, untilId });
+          setNotifications((prev) => (append ? [...prev, ...items] : items));
+        } else if (tab === 'search') {
+          const query = (opts?.queryOverride ?? submittedQuery).trim();
+          if (!query) {
+            setSearchNotes([]);
+            return;
+          }
+          const offset = append ? searchNotes.length : 0;
+          const items = await client.searchNotes({ query, limit: 25, offset });
+          setSearchNotes((prev) => (append ? mergeNotesById(prev, items) : items));
+        } else if (tab === 'drafts') {
+          await refreshDrafts();
+        }
+      } catch (cause) {
+        setFeedError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        setFeedLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [client, homeNotes, localNotes, notifications, refreshDrafts, searchNotes.length, submittedQuery],
+  );
 
-    if (payload.status !== 'published') {
-      setActiveTab('drafts');
-    }
-  };
-
-  const handlePublishAiNote = (payload: AiPublishPayload) => {
-    const initialReactions: Record<string, number> = {};
-    for (const emoji of payload.suggestedReactions.slice(0, 2)) {
-      initialReactions[emoji] = 1;
+  // Load account details, Home timeline, and staged drafts when connected.
+  useEffect(() => {
+    if (!client || !connection) {
+      setMe(null);
+      setHomeNotes([]);
+      setLocalNotes([]);
+      setSearchNotes([]);
+      setNotifications([]);
+      setStagedDrafts([]);
+      return;
     }
 
-    const baseTime = Date.now();
-    const author = {
-      handle: workspace.profile.handle,
-      displayName: workspace.profile.displayName,
-      avatarEmoji: workspace.profile.avatarEmoji,
-      avatarBg: workspace.profile.avatarBg,
-      host: workspace.profile.host,
-      isLocal: true,
-      roleBadge: 'Studio',
+    let cancelled = false;
+    setFeedLoading(true);
+    setFeedError(null);
+
+    void Promise.all([
+      client.getMe().catch(() => null),
+      client.getHomeTimeline({ limit: 25 }),
+      window.misskeyNimiHost?.listDrafts().catch(() => []),
+    ])
+      .then(([profile, timeline, drafts]) => {
+        if (cancelled) return;
+        if (profile) setMe(profile);
+        setHomeNotes(timeline);
+        if (drafts) setStagedDrafts(drafts);
+      })
+      .catch((cause) => {
+        if (cancelled) return;
+        setFeedError(cause instanceof Error ? cause.message : String(cause));
+      })
+      .finally(() => {
+        if (!cancelled) setFeedLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
     };
+  }, [client, connection]);
 
-    const primaryNote = createNoteRecord({
-      author,
-      text: payload.text,
-      cw: payload.cw,
-      visibility: payload.visibility,
-      status: payload.asDraft ? 'draft' : 'published',
-      tags: payload.hashtags,
-      reactions: payload.asDraft ? {} : initialReactions,
-      aiGenerated: true,
-      createdAt: new Date(baseTime).toISOString(),
-    });
-
-    const threadNotes: MisskeyNote[] = (payload.threadReplies ?? []).map(
-      (replyText, idx) =>
-        createNoteRecord({
-          author,
-          text: replyText,
-          visibility: payload.visibility,
-          status: payload.asDraft ? 'draft' : 'published',
-          tags: payload.hashtags,
-          aiGenerated: true,
-          createdAt: new Date(baseTime - (idx + 1) * 1000).toISOString(),
-        }),
-    );
-
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: [primaryNote, ...threadNotes, ...prev.notes],
-    }));
-
-    setAiDrawerOpen(false);
-    setActiveHashtag(null);
-    setActiveTab(payload.asDraft ? 'drafts' : 'home');
+  const handleTabChange = (next: ActiveTab) => {
+    setActiveTab(next);
+    setFeedError(null);
+    if (next === 'home' && homeNotes.length === 0) {
+      void loadActiveView('home');
+    } else if (next === 'local' && localNotes.length === 0) {
+      void loadActiveView('local');
+    } else if (next === 'notifications' && notifications.length === 0) {
+      void loadActiveView('notifications');
+    } else if (next === 'drafts') {
+      void refreshDrafts();
+    }
   };
 
-  const handleToggleReaction = (noteId: string, emoji: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: prev.notes.map((note) =>
-        note.id === noteId ? toggleNoteReaction(note, emoji) : note,
-      ),
-    }));
+  const handlePublishNote = async () => {
+    if (!client || !composer.text.trim()) return;
+    setPublishing(true);
+    setFeedError(null);
+    setActionBanner(null);
+
+    try {
+      const visibleUserIds =
+        composer.visibility === 'specified'
+          ? composer.visibleUserIdsRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+
+      const { createdNote } = await client.createNote({
+        text: composer.text.trim(),
+        cw: composer.cwEnabled && composer.cw.trim() ? composer.cw.trim() : null,
+        visibility: composer.visibility,
+        localOnly: composer.localOnly,
+        replyId: composer.replyToNote?.id ?? null,
+        visibleUserIds,
+      });
+
+      setHomeNotes((prev) => [createdNote, ...prev.filter((n) => n.id !== createdNote.id)]);
+      if (composer.visibility === 'public') {
+        setLocalNotes((prev) =>
+          prev.length > 0 ? [createdNote, ...prev.filter((n) => n.id !== createdNote.id)] : prev,
+        );
+      }
+      setComposer(EMPTY_COMPOSER);
+      setActionBanner(`Note published to ${connection?.instanceName || connection?.serverOrigin}.`);
+      setTimeout(() => setActionBanner(null), 3500);
+    } catch (cause) {
+      setFeedError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setPublishing(false);
+    }
   };
 
-  const handleVotePoll = (noteId: string, choiceId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: prev.notes.map((note) =>
-        note.id === noteId ? voteNotePoll(note, choiceId) : note,
-      ),
-    }));
+  const handleSaveLocalDraft = async () => {
+    if (!window.misskeyNimiHost || !composer.text.trim()) return;
+    setSavingDraft(true);
+    setFeedError(null);
+    try {
+      await window.misskeyNimiHost.saveDraft({
+        text: composer.text.trim(),
+        cw: composer.cwEnabled && composer.cw.trim() ? composer.cw.trim() : null,
+        visibility: composer.visibility,
+        localOnly: composer.localOnly,
+        replyId: composer.replyToNote?.id ?? null,
+      });
+      await refreshDrafts();
+      setActionBanner('Draft staged locally (not published to server).');
+      setTimeout(() => setActionBanner(null), 3000);
+    } catch (cause) {
+      setFeedError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSavingDraft(false);
+    }
   };
 
-  const handleToggleRenote = (noteId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: prev.notes.map((note) =>
-        note.id === noteId ? toggleNoteRenote(note) : note,
-      ),
-    }));
+  const handleDeleteDraft = async (draftId: string) => {
+    if (!window.misskeyNimiHost) return;
+    await window.misskeyNimiHost.deleteDraft({ id: draftId });
+    await refreshDrafts();
   };
 
-  const handleToggleClip = (noteId: string, clipId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: prev.notes.map((note) =>
-        note.id === noteId ? toggleNoteClip(note, clipId) : note,
-      ),
-    }));
-  };
-
-  const handleDeleteNote = (noteId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: prev.notes.filter((note) => note.id !== noteId),
-    }));
-  };
-
-  const handlePublishDraft = (noteId: string) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      notes: prev.notes.map((note) =>
-        note.id === noteId
-          ? {
-              ...note,
-              status: 'published',
-              scheduledFor: undefined,
-              createdAt: new Date().toISOString(),
+  const handleReact = async (noteId: string, reaction: string, alreadyMine: boolean) => {
+    if (!client) return;
+    setFeedError(null);
+    try {
+      if (alreadyMine) {
+        await client.deleteReaction(noteId);
+      } else {
+        await client.createReaction(noteId, reaction);
+      }
+      const updateList = (list: MisskeyNote[]): MisskeyNote[] =>
+        list.map((item) => {
+          const targetId = item.renote && !item.text ? item.renote.id : item.id;
+          if (targetId !== noteId) return item;
+          const applyReaction = (target: MisskeyNote): MisskeyNote => {
+            const nextReactions: Record<string, number> = { ...target.reactions };
+            if (target.myReaction && nextReactions[target.myReaction]) {
+              nextReactions[target.myReaction] = Math.max(0, nextReactions[target.myReaction] - 1);
+              if (nextReactions[target.myReaction] === 0) {
+                delete nextReactions[target.myReaction];
+              }
             }
-          : note,
-      ),
-    }));
-  };
+            if (!alreadyMine) {
+              nextReactions[reaction] = (nextReactions[reaction] ?? 0) + 1;
+            }
+            return {
+              ...target,
+              reactions: nextReactions,
+              myReaction: alreadyMine ? null : reaction,
+            };
+          };
+          if (item.renote && !item.text) {
+            return { ...item, renote: applyReaction(item.renote) };
+          }
+          return applyReaction(item);
+        });
 
-  const handleCreateAntenna = (data: Omit<Antenna, 'id'>) => {
-    const created: Antenna = {
-      ...data,
-      id: `ant-${Date.now()}`,
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      antennas: [...prev.antennas, created],
-    }));
-    setActiveAntennaId(created.id);
-    setActiveTab('antennas');
-  };
-
-  const handleDeleteAntenna = (antennaId: string) => {
-    setWorkspace((prev) => {
-      const remaining = prev.antennas.filter((a) => a.id !== antennaId);
-      if (activeAntennaId === antennaId) {
-        setActiveAntennaId(remaining[0]?.id ?? null);
-      }
-      return { ...prev, antennas: remaining };
-    });
-  };
-
-  const handleCreateClip = (data: Omit<ClipFolder, 'id' | 'createdAt'>) => {
-    const created: ClipFolder = {
-      ...data,
-      id: `clip-${Date.now()}`,
-      createdAt: new Date().toISOString(),
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      clips: [...prev.clips, created],
-    }));
-    setActiveClipId(created.id);
-    setActiveTab('clips');
-  };
-
-  const handleDeleteClip = (clipId: string) => {
-    setWorkspace((prev) => {
-      const remaining = prev.clips.filter((c) => c.id !== clipId);
-      if (activeClipId === clipId) {
-        setActiveClipId(remaining[0]?.id ?? null);
-      }
-      return {
-        ...prev,
-        clips: remaining,
-        notes: prev.notes.map((note) => ({
-          ...note,
-          clipIds: note.clipIds.filter((id) => id !== clipId),
-        })),
-      };
-    });
-  };
-
-  const handleExportJson = () => {
-    const json = exportActivityPubArchiveJson(workspace);
-    downloadTextFile(
-      `misskey-activitypub-archive-${new Date().toISOString().slice(0, 10)}.json`,
-      json,
-      'application/activity+json',
-    );
-  };
-
-  const handleExportMarkdown = () => {
-    const md = exportMarkdownArchive(workspace);
-    downloadTextFile(
-      `misskey-notes-archive-${new Date().toISOString().slice(0, 10)}.md`,
-      md,
-      'text/markdown',
-    );
-  };
-
-  const handleImportArchive = (raw: string, format: 'json' | 'markdown'): string => {
-    if (format === 'json') {
-      const result = importActivityPubArchiveJson(raw, workspace);
-      setWorkspace(result.state);
-      return `Imported ${result.importedNotes} notes, ${result.importedAntennas} antennas, and ${result.importedClips} clips.`;
+      setHomeNotes(updateList);
+      setLocalNotes(updateList);
+      setSearchNotes(updateList);
+    } catch (cause) {
+      setFeedError(cause instanceof Error ? cause.message : String(cause));
     }
-    const result = importMarkdownArchive(raw, workspace);
-    setWorkspace(result.state);
-    return `Imported ${result.importedNotes} notes from Markdown archive.`;
   };
+
+  const handleSearchSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) return;
+    setSubmittedQuery(q);
+    setActiveTab('search');
+    void loadActiveView('search', { queryOverride: q });
+  };
+
+  const handleHashtagClick = (tag: string) => {
+    const query = `#${tag}`;
+    setSearchQuery(query);
+    setSubmittedQuery(query);
+    setActiveTab('search');
+    void loadActiveView('search', { queryOverride: query });
+  };
+
+  const handleDisconnect = async () => {
+    await window.misskeyNimiHost?.disconnect();
+    setConnection(null);
+    setSwitchingInstance(false);
+    setComposer(EMPTY_COMPOSER);
+    setCopilotOpen(false);
+    setCopilotFocusedNote(null);
+  };
+
+  const handleLoadCopilotDraft = (suggested: SuggestedNoteDraft) => {
+    setComposer((prev) => ({
+      ...prev,
+      text: suggested.text,
+      cw: suggested.cw ?? '',
+      cwEnabled: Boolean(suggested.cw),
+      visibility: suggested.visibility,
+      fromCopilot: true,
+    }));
+  };
+
+  const activeNotes: readonly MisskeyNote[] =
+    activeTab === 'local'
+      ? localNotes
+      : activeTab === 'search'
+        ? searchNotes
+        : homeNotes;
+
+  const activeFeedLabel =
+    activeTab === 'home'
+      ? 'Home Timeline'
+      : activeTab === 'local'
+        ? 'Local Timeline'
+        : activeTab === 'notifications'
+          ? 'Notifications'
+          : activeTab === 'search'
+            ? submittedQuery
+              ? `Search: ${submittedQuery}`
+              : 'Search Notes'
+            : 'Staged Drafts';
+
+  if (bootLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Loader2 className="w-7 h-7 animate-spin" style={{ color: 'var(--mk-accent)' }} />
+      </div>
+    );
+  }
+
+  if (!connection || switchingInstance) {
+    return (
+      <ConnectInstanceView
+        initialServerUrl={connection?.serverUrl ?? ''}
+        onConnected={(nextConn) => {
+          setConnection(nextConn);
+          setSwitchingInstance(false);
+          setActiveTab('home');
+        }}
+        onCancelSwitch={connection ? () => setSwitchingInstance(false) : undefined}
+      />
+    );
+  }
+
+  const maxNoteTextLength = connection.maxNoteTextLength || 3000;
+  const activeUsername = me?.username || connection.username || 'user';
+  const activeDisplayName = me?.name?.trim() || connection.userDisplayName || activeUsername;
 
   return (
-    <div className="min-h-screen px-3 py-4 sm:px-5 lg:px-6">
-      <div className="mx-auto grid max-w-[1380px] grid-cols-1 gap-4 lg:grid-cols-[248px_minmax(0,1fr)_300px]">
-        {/* Left Navigation Rail */}
-        <StudioSidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          onOpenAiDrawer={() => setAiDrawerOpen(true)}
-          onOpenPortability={() => setPortabilityOpen(true)}
-          publishedCount={publishedNotes.length}
-          antennasCount={workspace.antennas.length}
-          clipsCount={workspace.clips.length}
-          draftsCount={draftsCount}
-          profile={workspace.profile}
-          themePreference={themePreference}
-          onChangeTheme={setThemePreference}
-        />
-
-        {/* Center Main Timeline Column */}
-        <main className="min-w-0 space-y-4">
-          {/* Sticky Studio Header */}
-          <header className="mk-glass-card sticky top-3 z-20 rounded-3xl px-4 py-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
-                  style={{
-                    backgroundColor: 'var(--mk-accent-soft)',
-                    color: 'var(--mk-accent-deep)',
-                  }}
-                >
-                  {activeTab === 'home' && <Home className="h-4 w-4" />}
-                  {activeTab === 'antennas' && <Radio className="h-4 w-4" />}
-                  {activeTab === 'clips' && <Bookmark className="h-4 w-4" />}
-                  {activeTab === 'drafts' && <Clock className="h-4 w-4" />}
-                </span>
-                <div className="min-w-0">
-                  <h1 className="truncate text-base font-bold leading-tight">
-                    {activeScopeLabel}
-                  </h1>
-                </div>
-                <span
-                  data-testid="mk-note-count"
-                  className="rounded-full px-2.5 py-0.5 text-xs font-semibold tabular-nums"
-                  style={{
-                    backgroundColor: 'var(--mk-accent-soft)',
-                    color: 'var(--mk-accent-deep)',
-                  }}
-                >
-                  {publishedNotes.length}{' '}
-                  {publishedNotes.length === 1 ? 'note' : 'notes'}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <div className="relative">
-                  <Search
-                    className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
-                    style={{ color: 'var(--mk-fg-muted)' }}
-                  />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search notes, @handles, #tags..."
-                    aria-label="Search timeline notes"
-                    className="mk-input w-48 sm:w-60 rounded-xl py-1.5 pl-8 pr-3 text-xs"
-                  />
-                </div>
-              </div>
+    <div className="min-h-screen flex">
+      {/* Sidebar */}
+      <aside
+        className="w-64 shrink-0 hidden md:flex flex-col p-4 sticky top-0 h-screen"
+        style={{
+          borderRight: '1px solid var(--mk-divider)',
+          backgroundColor: 'var(--mk-header)',
+        }}
+      >
+        <div className="flex items-center gap-2.5 px-2 mb-5">
+          <MisskeyBrandMark size={32} />
+          <div className="min-w-0">
+            <div className="text-sm font-bold truncate" style={{ color: 'var(--mk-fg)' }}>
+              {connection.instanceName || 'Misskey'}
             </div>
-
-            {/* Contextual Selector Row for Antennas / Clips / Active Hashtag */}
-            {activeTab === 'antennas' && workspace.antennas.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                {workspace.antennas.map((antenna) => {
-                  const selected = activeAntenna?.id === antenna.id;
-                  return (
-                    <button
-                      key={antenna.id}
-                      type="button"
-                      onClick={() => setActiveAntennaId(antenna.id)}
-                      className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-xs font-semibold transition-all cursor-pointer"
-                      style={{
-                        backgroundColor: selected
-                          ? 'var(--mk-accent)'
-                          : 'var(--mk-panel-subtle)',
-                        color: selected
-                          ? 'var(--mk-fg-on-accent)'
-                          : 'var(--mk-fg-secondary)',
-                      }}
-                    >
-                      <span>{antenna.icon}</span>
-                      <span>{antenna.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {activeTab === 'clips' && workspace.clips.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                {workspace.clips.map((clip) => {
-                  const selected = activeClip?.id === clip.id;
-                  return (
-                    <button
-                      key={clip.id}
-                      type="button"
-                      onClick={() => setActiveClipId(clip.id)}
-                      className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-xs font-semibold transition-all cursor-pointer"
-                      style={{
-                        backgroundColor: selected
-                          ? clip.accent
-                          : 'var(--mk-panel-subtle)',
-                        color: selected ? '#ffffff' : 'var(--mk-fg-secondary)',
-                      }}
-                    >
-                      <span>{clip.icon}</span>
-                      <span>{clip.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {activeHashtag && (
-              <div className="flex items-center gap-2 text-xs">
-                <span style={{ color: 'var(--mk-fg-muted)' }}>Filtered by tag:</span>
-                <button
-                  type="button"
-                  onClick={() => setActiveHashtag(null)}
-                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--mk-hashtag-soft)',
-                    color: 'var(--mk-hashtag)',
-                  }}
-                >
-                  #{activeHashtag}
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            )}
-          </header>
-
-          {/* Antenna Rules Banner */}
-          {activeTab === 'antennas' && activeAntenna && (
-            <div className="mk-glass-card rounded-2xl px-4 py-3 text-xs space-y-1">
-              <div className="font-semibold">
-                {activeAntenna.icon} {activeAntenna.name} — {activeAntenna.description}
-              </div>
-              <div className="flex flex-wrap gap-2" style={{ color: 'var(--mk-fg-muted)' }}>
-                <span>
-                  <strong>Include:</strong>{' '}
-                  {activeAntenna.includeKeywords.join(', ') || 'Any note'}
-                </span>
-                {activeAntenna.excludeKeywords.length > 0 && (
-                  <span>
-                    <strong>Exclude:</strong> {activeAntenna.excludeKeywords.join(', ')}
-                  </span>
-                )}
-              </div>
+            <div className="text-[11px] font-mono truncate" style={{ color: 'var(--mk-fg-muted)' }}>
+              {new URL(connection.serverOrigin).host}
+              {connection.serverVersion ? ` · ${connection.serverVersion}` : ''}
             </div>
-          )}
+          </div>
+        </div>
 
-          {/* Clip Folder Banner */}
-          {activeTab === 'clips' && activeClip && (
-            <div
-              className="mk-glass-card rounded-2xl px-4 py-3 text-xs flex items-center justify-between gap-2"
-              style={{ borderLeft: `4px solid ${activeClip.accent}` }}
-            >
-              <div>
-                <div className="font-semibold">
-                  {activeClip.icon} {activeClip.name}
-                </div>
-                <div style={{ color: 'var(--mk-fg-muted)' }}>
-                  {activeClip.description}
-                </div>
-              </div>
-              <span
-                className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums"
+        <nav className="space-y-1 flex-1" aria-label="Primary Navigation">
+          {(
+            [
+              { id: 'home', label: 'Home Timeline', icon: Home },
+              { id: 'local', label: 'Local Timeline', icon: Globe },
+              { id: 'notifications', label: 'Notifications', icon: Bell },
+              { id: 'search', label: 'Search Notes', icon: Search },
+              {
+                id: 'drafts',
+                label: `Staged Drafts${stagedDrafts.length > 0 ? ` (${stagedDrafts.length})` : ''}`,
+                icon: FileEdit,
+              },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleTabChange(item.id)}
+                className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold cursor-pointer border-0 text-left transition-colors"
                 style={{
-                  backgroundColor: 'var(--mk-panel-subtle)',
-                  color: 'var(--mk-fg-secondary)',
+                  backgroundColor: active ? 'var(--mk-accent-soft)' : 'transparent',
+                  color: active ? 'var(--mk-accent-deep)' : 'var(--mk-fg-secondary)',
                 }}
               >
-                {visibleNotes.length} clipped
-              </span>
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div
+          className="pt-3 mt-3 space-y-2"
+          style={{ borderTop: '1px solid var(--mk-divider)' }}
+        >
+          <div
+            className="px-3 py-2.5 rounded-xl"
+            style={{
+              backgroundColor: 'var(--mk-panel-subtle)',
+              border: '1px solid var(--mk-divider)',
+            }}
+          >
+            <div className="text-xs font-bold truncate" style={{ color: 'var(--mk-fg)' }}>
+              {activeDisplayName}
+            </div>
+            <div className="text-[11px] font-mono truncate" style={{ color: 'var(--mk-fg-muted)' }}>
+              @{activeUsername}
+            </div>
+            {me && (
+              <div
+                className="flex items-center gap-2.5 mt-1.5 text-[11px] tabular-nums"
+                style={{ color: 'var(--mk-fg-secondary)' }}
+              >
+                <span>{me.notesCount ?? 0} notes</span>
+                <span>{me.followersCount ?? 0} followers</span>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSwitchingInstance(true)}
+              className="mk-btn-subtle inline-flex items-center justify-center gap-1 px-2 py-2 rounded-xl text-xs font-medium cursor-pointer"
+            >
+              <SwitchCamera className="w-3.5 h-3.5" />
+              Switch
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDisconnect()}
+              className="mk-btn-subtle inline-flex items-center justify-center gap-1 px-2 py-2 rounded-xl text-xs font-medium cursor-pointer"
+              style={{ color: 'var(--mk-love)' }}
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Disconnect
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="mk-glass-header sticky top-0 z-20 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="md:hidden">
+              <MisskeyBrandMark size={26} />
+            </span>
+            <h1 className="text-base font-bold m-0 truncate" style={{ color: 'var(--mk-fg)' }}>
+              {activeFeedLabel}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {activeTab !== 'drafts' && (
+              <button
+                type="button"
+                onClick={() => void loadActiveView(activeTab)}
+                disabled={feedLoading}
+                aria-label="Refresh feed"
+                className="mk-btn-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${feedLoading ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Refresh</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setCopilotInitialMode('digest');
+                setCopilotOpen(true);
+              }}
+              className="mk-btn-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+              style={{ color: 'var(--mk-accent-deep)' }}
+              title="Open Fediverse Copilot (Alt+M)"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Copilot</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              aria-label="Toggle color theme"
+              className="mk-btn-subtle p-1.5 rounded-xl cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        {/* Compact mobile navigation bar */}
+        <div
+          className="flex md:hidden items-center gap-1 px-3 py-2 overflow-x-auto"
+          style={{ borderBottom: '1px solid var(--mk-divider)' }}
+        >
+          {(
+            [
+              { id: 'home', label: 'Home' },
+              { id: 'local', label: 'Local' },
+              { id: 'notifications', label: 'Alerts' },
+              { id: 'search', label: 'Search' },
+              { id: 'drafts', label: `Drafts (${stagedDrafts.length})` },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handleTabChange(item.id)}
+              className="px-3 py-1.5 rounded-xl text-xs font-semibold border-0 cursor-pointer shrink-0"
+              style={{
+                backgroundColor:
+                  activeTab === item.id ? 'var(--mk-accent-soft)' : 'transparent',
+                color: activeTab === item.id ? 'var(--mk-accent-deep)' : 'var(--mk-fg-secondary)',
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <main className="w-full max-w-3xl mx-auto px-4 py-5 flex-1">
+          <NoteComposerBar
+            draft={composer}
+            maxNoteTextLength={maxNoteTextLength}
+            publishing={publishing}
+            savingDraft={savingDraft}
+            onChange={setComposer}
+            onPublish={() => void handlePublishNote()}
+            onSaveDraft={() => void handleSaveLocalDraft()}
+            onOpenCopilotDraft={() => {
+              setCopilotInitialMode('draft');
+              setCopilotFocusedNote(composer.replyToNote);
+              setCopilotOpen(true);
+            }}
+          />
+
+          {actionBanner && (
+            <div
+              className="mb-4 px-3.5 py-2.5 rounded-xl text-xs font-semibold"
+              style={{
+                backgroundColor: 'var(--mk-mint-soft)',
+                color: 'var(--mk-mint)',
+                border: '1px solid color-mix(in srgb, var(--mk-mint) 35%, transparent)',
+              }}
+            >
+              {actionBanner}
             </div>
           )}
 
-          {/* Note Composer on Home and Drafts */}
-          {(activeTab === 'home' || activeTab === 'drafts') && (
-            <NoteComposer onSubmit={handleCreateNote} />
+          {feedError && (
+            <div
+              role="alert"
+              className="mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2"
+              style={{
+                backgroundColor: 'var(--mk-love-soft)',
+                color: 'var(--mk-love)',
+                border: '1px solid color-mix(in srgb, var(--mk-love) 35%, transparent)',
+              }}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{feedError}</span>
+            </div>
           )}
 
-          {/* Timeline Feed */}
-          <section aria-label="Notes timeline" className="space-y-3">
-            {visibleNotes.length === 0 ? (
-              <div className="mk-glass-card rounded-3xl p-8 text-center space-y-2">
-                <div className="text-2xl" aria-hidden="true">
-                  🌿
-                </div>
-                <div className="text-sm font-semibold">
-                  No notes match this view yet
-                </div>
-                <p className="text-xs" style={{ color: 'var(--mk-fg-muted)' }}>
-                  {activeTab === 'clips'
-                    ? 'Click “Clip” on any note in your Home timeline to save it to this folder.'
-                    : activeTab === 'antennas'
-                      ? 'Adjust your Antenna keywords or compose a note matching its topics.'
-                      : 'Compose a fresh MFM note above or open AI Fediverse Studio for inspiration.'}
-                </p>
-                {activeTab === 'home' && (
-                  <button
-                    type="button"
-                    onClick={() => setAiDrawerOpen(true)}
-                    className="mk-btn-accent mt-2 inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs cursor-pointer"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Draft with AI Studio
-                  </button>
-                )}
-              </div>
-            ) : (
-              visibleNotes.map((note) => (
-                <NoteCard
-                  key={note.id}
-                  note={note}
-                  clips={workspace.clips}
-                  reactionPalette={workspace.customReactionPalette}
-                  onToggleReaction={handleToggleReaction}
-                  onVotePoll={handleVotePoll}
-                  onToggleRenote={handleToggleRenote}
-                  onToggleClip={handleToggleClip}
-                  onSelectHashtag={(tag) => {
-                    setActiveHashtag(tag);
-                    setActiveTab('home');
-                  }}
-                  onDeleteNote={handleDeleteNote}
-                  onPublishDraft={
-                    note.status !== 'published' ? handlePublishDraft : undefined
-                  }
-                />
-              ))
-            )}
-          </section>
-        </main>
+          {activeTab === 'search' && (
+            <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 mb-4">
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search notes on your connected Misskey server…"
+                className="mk-input flex-1 rounded-xl px-3.5 py-2.5 text-sm"
+              />
+              <button
+                type="submit"
+                disabled={!searchQuery.trim() || feedLoading}
+                className="mk-btn-accent inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm border-0 cursor-pointer"
+              >
+                <Search className="w-4 h-4" />
+                Search
+              </button>
+            </form>
+          )}
 
-        {/* Right Contextual Studio Rail */}
-        <RightPanel
-          notes={workspace.notes}
-          antennas={workspace.antennas}
-          clips={workspace.clips}
-          activeAntennaId={activeTab === 'antennas' ? activeAntenna?.id ?? null : null}
-          activeClipId={activeTab === 'clips' ? activeClip?.id ?? null : null}
-          activeHashtag={activeHashtag}
-          trendingHashtags={trendingHashtags}
-          onSelectAntenna={(id) => {
-            setActiveAntennaId(id);
-            setActiveTab('antennas');
-          }}
-          onCreateAntenna={handleCreateAntenna}
-          onDeleteAntenna={handleDeleteAntenna}
-          onSelectClip={(id) => {
-            setActiveClipId(id);
-            setActiveTab('clips');
-          }}
-          onCreateClip={handleCreateClip}
-          onDeleteClip={handleDeleteClip}
-          onSelectHashtag={(tag) => {
-            setActiveHashtag(tag);
-            if (tag) setActiveTab('home');
-          }}
-          onQuickExportJson={handleExportJson}
-          onQuickExportMarkdown={handleExportMarkdown}
-          onOpenPortability={() => setPortabilityOpen(true)}
-        />
+          {activeTab === 'notifications' ? (
+            <NotificationsView notifications={notifications} loading={feedLoading} />
+          ) : activeTab === 'drafts' ? (
+            <div className="space-y-3">
+              {stagedDrafts.length === 0 ? (
+                <div className="mk-glass-card rounded-2xl p-8 text-center">
+                  <FileEdit
+                    className="w-8 h-8 mx-auto mb-2"
+                    style={{ color: 'var(--mk-fg-muted)' }}
+                  />
+                  <p className="text-sm font-medium m-0" style={{ color: 'var(--mk-fg)' }}>
+                    No staged drafts yet
+                  </p>
+                  <p className="text-xs mt-1 m-0" style={{ color: 'var(--mk-fg-muted)' }}>
+                    Drafts saved in the composer or staged via cross-app{' '}
+                    <code className="font-mono">fediverse.create_draft</code> appear here for your
+                    explicit review before publishing.
+                  </p>
+                </div>
+              ) : (
+                stagedDrafts.map((item) => (
+                  <div key={item.id} className="mk-glass-card rounded-2xl p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold" style={{ color: 'var(--mk-accent-deep)' }}>
+                        {item.visibility}
+                        {item.localOnly ? ' · local only' : ''} ·{' '}
+                        {item.source === 'integration' ? 'staged by integration' : 'saved by you'}
+                      </span>
+                      <time style={{ color: 'var(--mk-fg-muted)' }}>
+                        {new Date(item.createdAt).toLocaleString()}
+                      </time>
+                    </div>
+                    {item.cw && (
+                      <div className="text-xs font-semibold" style={{ color: 'var(--mk-warn)' }}>
+                        CW: {item.cw}
+                      </div>
+                    )}
+                    <p className="text-sm m-0 whitespace-pre-wrap" style={{ color: 'var(--mk-fg)' }}>
+                      {item.text}
+                    </p>
+                    <div className="flex items-center justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteDraft(item.id)}
+                        className="mk-btn-subtle inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs cursor-pointer"
+                        style={{ color: 'var(--mk-love)' }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setComposer({
+                            text: item.text,
+                            cw: item.cw ?? '',
+                            cwEnabled: Boolean(item.cw),
+                            visibility: item.visibility,
+                            localOnly: item.localOnly,
+                            visibleUserIdsRaw: '',
+                            replyToNote: null,
+                            fromCopilot: false,
+                          });
+                          setActiveTab('home');
+                        }}
+                        className="mk-btn-accent px-3 py-1.5 rounded-xl text-xs border-0 cursor-pointer"
+                      >
+                        Load into Composer
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {feedLoading && activeNotes.length === 0 ? (
+                <div className="mk-glass-card rounded-2xl p-10 text-center">
+                  <Loader2
+                    className="w-6 h-6 animate-spin mx-auto mb-2"
+                    style={{ color: 'var(--mk-accent)' }}
+                  />
+                  <p className="text-xs m-0" style={{ color: 'var(--mk-fg-muted)' }}>
+                    Loading live notes from {connection.instanceName || connection.serverOrigin}…
+                  </p>
+                </div>
+              ) : activeNotes.length === 0 ? (
+                <div className="mk-glass-card rounded-2xl p-8 text-center">
+                  <p className="text-sm font-medium m-0" style={{ color: 'var(--mk-fg)' }}>
+                    {activeTab === 'search' && !submittedQuery
+                      ? 'Enter keywords or a #hashtag to search your Misskey server.'
+                      : 'No notes returned by the server for this view.'}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {activeNotes.map((note) => (
+                    <LiveNoteCard
+                      key={note.id}
+                      note={note}
+                      serverOrigin={connection.serverOrigin}
+                      proxyBaseUrl={connection.proxyBaseUrl}
+                      onReact={handleReact}
+                      onReply={(target) => {
+                        setComposer((prev) => ({
+                          ...prev,
+                          replyToNote: target,
+                        }));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      onSelectHashtag={handleHashtagClick}
+                      onAskCopilot={(target) => {
+                        setCopilotFocusedNote(target);
+                        setCopilotInitialMode('thread');
+                        setCopilotOpen(true);
+                      }}
+                    />
+                  ))}
+
+                  <div className="pt-2 text-center">
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={() => void loadActiveView(activeTab, { append: true })}
+                      className="mk-btn-subtle inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer"
+                    >
+                      {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {loadingMore ? 'Loading more…' : 'Load Older Notes'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </main>
       </div>
 
-      {/* On-Demand AI Fediverse Studio Drawer (only mounted when opened) */}
-      <AiStudioDrawer
-        open={aiDrawerOpen}
-        onClose={() => setAiDrawerOpen(false)}
-        activeScopeLabel={activeScopeLabel}
-        scopedNotes={visibleNotes.length > 0 ? visibleNotes : publishedNotes}
-        recentHashtags={trendingHashtags.map((item) => item.tag)}
-        onPublishNote={handlePublishAiNote}
-        streamTurnFn={streamTurnFn}
-        abortSignalNonce={abortSignalNonce}
-      />
-
-      {/* Offline Archive & Portability Modal */}
-      <PortabilityModal
-        open={portabilityOpen}
-        onClose={() => setPortabilityOpen(false)}
-        onExportJson={handleExportJson}
-        onExportMarkdown={handleExportMarkdown}
-        onImportContent={handleImportArchive}
+      <FediverseCopilotDrawer
+        open={copilotOpen}
+        initialMode={copilotInitialMode}
+        onClose={() => setCopilotOpen(false)}
+        notes={activeNotes}
+        focusedNote={copilotFocusedNote}
+        onClearFocusedNote={() => setCopilotFocusedNote(null)}
+        instanceName={connection.instanceName}
+        maxNoteTextLength={maxNoteTextLength}
+        activeFeedLabel={activeFeedLabel}
+        currentUsername={activeUsername}
+        onLoadDraftToComposer={handleLoadCopilotDraft}
       />
     </div>
   );
+};
+
+function mergeNotesById(existing: readonly MisskeyNote[], incoming: readonly MisskeyNote[]): MisskeyNote[] {
+  const seen = new Set(existing.map((n) => n.id));
+  const merged = [...existing];
+  for (const note of incoming) {
+    if (!seen.has(note.id)) {
+      seen.add(note.id);
+      merged.push(note);
+    }
+  }
+  return merged;
 }
