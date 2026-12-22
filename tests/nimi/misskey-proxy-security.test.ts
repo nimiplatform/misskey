@@ -4,7 +4,9 @@ import {
   encodeMisskeyProxyBaseUrl,
   handleMisskeyProxyRequest,
   INTERNAL_MISSKEY_COMPANION_ORIGIN,
+  MISSKEY_CONNECTION_ID_HEADER,
   MisskeyServerOriginAllowlist,
+  parseCanonicalPathSegments,
   parseMisskeyProxyRequestUrl,
   validateMisskeyServerOrigin,
 } from '../../src-electron/misskey-proxy';
@@ -297,5 +299,325 @@ describe('Misskey scoped main-process proxy security boundaries', () => {
     expect(lastTargetMethod).toBe('GET');
     expect(lastTargetHeaders.authorization).toBeUndefined();
     expect(lastTargetHeaders.cookie).toBeUndefined();
+  });
+
+  it('injects auth ONLY in main process bound to origin + connectionId, strips renderer auth headers & body i tokens, and enforces base path / traversal checks', async () => {
+    const receivedRequests: Array<{
+      path: string;
+      authorization: string | undefined;
+      cookie: string | undefined;
+      xApiKey: string | undefined;
+      proxyAuth: string | undefined;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const upstreamServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let parsedBody: Record<string, unknown> = {};
+        try {
+          parsedBody = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          parsedBody = {};
+        }
+        receivedRequests.push({
+          path: req.url || '/',
+          authorization: req.headers.authorization,
+          cookie: req.headers.cookie,
+          xApiKey: req.headers['x-api-key'] as string | undefined,
+          proxyAuth: req.headers['proxy-authorization'],
+          body: parsedBody,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => upstreamServer.close(() => resolve())));
+    const port = (upstreamServer.address() as { port: number }).port;
+    const serverOrigin = `http://127.0.0.1:${port}`;
+    const serverBaseUrl = `${serverOrigin}/misskey`;
+
+    const allowlist = new MisskeyServerOriginAllowlist(null, [serverOrigin]);
+    const proxyBase = encodeMisskeyProxyBaseUrl(serverBaseUrl, INTERNAL_MISSKEY_COMPANION_ORIGIN);
+    let activeConnectionId: string | null = 'conn-session-alpha';
+
+    const proxyOptions = {
+      allowlist,
+      getActiveConnectionId: () => activeConnectionId,
+      getActiveServerBasePath: (origin: string) => (origin === serverOrigin ? '/misskey' : null),
+      getApiTokenForOrigin: (origin: string, connectionId?: string) =>
+        origin === serverOrigin && connectionId === activeConnectionId
+          ? 'main-process-secret-token'
+          : null,
+      rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
+    };
+
+    // 1. Valid request: renderer spoofed Authorization, Cookie, X-Api-Key, Proxy-Authorization, and JSON body `i` MUST be stripped; ONLY main-process Bearer token is sent.
+    const validRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/notes/timeline`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer renderer-spoofed-token',
+          cookie: 'renderer_cookie=bad',
+          'x-api-key': 'renderer-spoofed-key',
+          'proxy-authorization': 'Basic spoofed',
+          [MISSKEY_CONNECTION_ID_HEADER]: 'conn-session-alpha',
+        },
+        body: JSON.stringify({ i: 'renderer-spoofed-misskey-i', limit: 10 }),
+      }),
+      proxyOptions,
+    );
+    expect(validRes.status).toBe(200);
+    expect(receivedRequests).toHaveLength(1);
+    expect(receivedRequests[0].authorization).toBe('Bearer main-process-secret-token');
+    expect(receivedRequests[0].cookie).toBeUndefined();
+    expect(receivedRequests[0].xApiKey).toBeUndefined();
+    expect(receivedRequests[0].proxyAuth).toBeUndefined();
+    expect(receivedRequests[0].body).toEqual({ limit: 10 });
+    expect('i' in receivedRequests[0].body).toBe(false);
+
+    // 2. Stale connectionId after switch -> 409 Conflict, 0 upstream hits
+    activeConnectionId = 'conn-session-beta';
+    const staleRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/notes/timeline`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [MISSKEY_CONNECTION_ID_HEADER]: 'conn-session-alpha',
+        },
+        body: JSON.stringify({ limit: 5 }),
+      }),
+      proxyOptions,
+    );
+    expect(staleRes.status).toBe(409);
+    expect(receivedRequests).toHaveLength(1);
+
+    // 3. Missing connectionId on POST /api/* when active session binding is enabled -> 409 Conflict
+    const missingHeaderRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/notes/timeline`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ limit: 5 }),
+      }),
+      proxyOptions,
+    );
+    expect(missingHeaderRes.status).toBe(409);
+    expect(receivedRequests).toHaveLength(1);
+
+    // 4. Path outside configured /misskey base path -> 403 Forbidden
+    const rootProxyBase = encodeMisskeyProxyBaseUrl(serverOrigin, INTERNAL_MISSKEY_COMPANION_ORIGIN);
+    const outsideBaseRes = await handleMisskeyProxyRequest(
+      new Request(`${rootProxyBase}/admin/secret`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [MISSKEY_CONNECTION_ID_HEADER]: 'conn-session-beta',
+        },
+        body: '{}',
+      }),
+      proxyOptions,
+    );
+    expect(outsideBaseRes.status).toBe(403);
+    expect(receivedRequests).toHaveLength(1);
+
+    // 5. Traversal segment (%2e%2e / %2f) -> 400 Bad Request; base-path escape via dot normalization -> 403 Forbidden
+    expect(() => parseCanonicalPathSegments('/api/%2e%2e/secret')).toThrow(/dot traversal/i);
+
+    const encodedSeparatorRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/notes%2f..%2fsecret`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [MISSKEY_CONNECTION_ID_HEADER]: 'conn-session-beta',
+        },
+        body: '{}',
+      }),
+      proxyOptions,
+    );
+    expect(encodedSeparatorRes.status).toBe(400);
+    expect(receivedRequests).toHaveLength(1);
+
+    const escapedBaseRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/%2e%2e/%2e%2e/admin/secret`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [MISSKEY_CONNECTION_ID_HEADER]: 'conn-session-beta',
+        },
+        body: '{}',
+      }),
+      proxyOptions,
+    );
+    expect(escapedBaseRes.status).toBe(403);
+    expect(receivedRequests).toHaveLength(1);
+
+    // 6. Disconnected (activeConnectionId === null) -> 401 Unauthorized, 0 upstream hits
+    activeConnectionId = null;
+    const disconnectedRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/notes/timeline`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [MISSKEY_CONNECTION_ID_HEADER]: 'conn-session-beta',
+        },
+        body: '{}',
+      }),
+      proxyOptions,
+    );
+    expect(disconnectedRes.status).toBe(401);
+    expect(receivedRequests).toHaveLength(1);
+  });
+
+  it('strips credential query params (i, token, api_key, access_token) on cross-origin redirects and unconditionally rejects GET 307/308 cross-origin redirects', async () => {
+    const targetHits: Array<{
+      url: string;
+      authorization: string | undefined;
+      cookie: string | undefined;
+    }> = [];
+
+    const targetServer = http.createServer((req, res) => {
+      targetHits.push({
+        url: req.url || '/',
+        authorization: req.headers.authorization,
+        cookie: req.headers.cookie,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => targetServer.close(() => resolve())));
+    const targetPort = (targetServer.address() as { port: number }).port;
+    const targetOrigin = `http://127.0.0.1:${targetPort}`;
+
+    const sourceServer = http.createServer((req, res) => {
+      const pathname = (req.url || '/').split('?')[0];
+      if (pathname === '/redirect-302-query') {
+        res.writeHead(302, {
+          Location: `${targetOrigin}/media/card.png?i=misskey-secret-i&token=tok-123&api_key=key-456&access_token=acc-789&leaked=misskey-secret-i&keep=safe`,
+        });
+        res.end();
+        return;
+      }
+      if (pathname === '/redirect-get-307') {
+        res.writeHead(307, { Location: `${targetOrigin}/media/should-not-hit` });
+        res.end();
+        return;
+      }
+      if (pathname === '/redirect-get-308') {
+        res.writeHead(308, { Location: `${targetOrigin}/media/should-not-hit` });
+        res.end();
+        return;
+      }
+      if (pathname === '/redirect-embedded-creds') {
+        res.writeHead(302, { Location: `http://user:pass@127.0.0.1:${targetPort}/media` });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => sourceServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => sourceServer.close(() => resolve())));
+    const sourcePort = (sourceServer.address() as { port: number }).port;
+    const sourceOrigin = `http://127.0.0.1:${sourcePort}`;
+
+    const allowlist = new MisskeyServerOriginAllowlist(null, [sourceOrigin, targetOrigin]);
+    const proxyBase = encodeMisskeyProxyBaseUrl(sourceOrigin, INTERNAL_MISSKEY_COMPANION_ORIGIN);
+
+    // 1. Bodyless GET 302 cross-origin redirect MUST strip i, token, api_key, access_token and auth headers
+    const queryRedirectRes = await handleMisskeyProxyRequest(
+      new Request(
+        `${proxyBase}/redirect-302-query?i=misskey-secret-i&token=tok-123&api_key=key-456`,
+        { method: 'GET' },
+      ),
+      {
+        allowlist,
+        getApiTokenForOrigin: (origin) => (origin === sourceOrigin ? 'secret-source-token' : null),
+        rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
+      },
+    );
+    expect(queryRedirectRes.status).toBe(200);
+    expect(targetHits).toHaveLength(1);
+    const landed = new URL(targetHits[0].url, targetOrigin);
+    expect(landed.searchParams.get('i')).toBeNull();
+    expect(landed.searchParams.get('token')).toBeNull();
+    expect(landed.searchParams.get('api_key')).toBeNull();
+    expect(landed.searchParams.get('access_token')).toBeNull();
+    expect(landed.searchParams.get('leaked')).toBeNull();
+    expect(landed.searchParams.get('keep')).toBe('safe');
+    expect(targetHits[0].authorization).toBeUndefined();
+    expect(targetHits[0].cookie).toBeUndefined();
+
+    // 2. GET 307 and GET 308 cross-origin redirects MUST be rejected with 403 (0 hits to targetServer)
+    for (const pathSegment of ['/redirect-get-307', '/redirect-get-308']) {
+      const res = await handleMisskeyProxyRequest(
+        new Request(`${proxyBase}${pathSegment}`, { method: 'GET' }),
+        {
+          allowlist,
+          getApiTokenForOrigin: (origin) =>
+            origin === sourceOrigin ? 'secret-source-token' : null,
+          rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
+        },
+      );
+      expect(res.status).toBe(403);
+    }
+    expect(targetHits).toHaveLength(1);
+
+    // 3. Redirect with embedded credentials MUST be rejected with 403
+    const embeddedCredRes = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/redirect-embedded-creds`, { method: 'GET' }),
+      {
+        allowlist,
+        getApiTokenForOrigin: (origin) => (origin === sourceOrigin ? 'secret-source-token' : null),
+        rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
+      },
+    );
+    expect(embeddedCredRes.status).toBe(403);
+    expect(targetHits).toHaveLength(1);
+  });
+
+  it('blocks same-origin redirects that attempt to escape the configured instance base path', async () => {
+    let outsideHits = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/misskey/api/redirect-escape') {
+        res.writeHead(302, { Location: '/other-service/internal-secret' });
+        res.end();
+        return;
+      }
+      if (req.url === '/other-service/internal-secret') {
+        outsideHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ leaked: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as { port: number }).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const allowlist = new MisskeyServerOriginAllowlist(null, [origin]);
+    const proxyBase = encodeMisskeyProxyBaseUrl(`${origin}/misskey`, INTERNAL_MISSKEY_COMPANION_ORIGIN);
+
+    const res = await handleMisskeyProxyRequest(
+      new Request(`${proxyBase}/api/redirect-escape`, {
+        method: 'GET',
+      }),
+      {
+        allowlist,
+        getActiveConnectionId: () => 'conn-1',
+        getActiveServerBasePath: (o) => (o === origin ? '/misskey' : null),
+        getApiTokenForOrigin: (o, connId) =>
+          o === origin && connId === 'conn-1' ? 'secret-token' : null,
+        rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
+      },
+    );
+    expect(res.status).toBe(403);
+    expect(outsideHits).toBe(0);
   });
 });

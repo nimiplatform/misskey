@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bell,
@@ -10,16 +10,16 @@ import {
   Moon,
   RefreshCw,
   Search,
+  ShieldAlert,
   Sparkles,
   Sun,
   SwitchCamera,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   createMisskeyClient,
-  type MisskeyMeDetailed,
   type MisskeyNote,
-  type MisskeyNotification,
 } from '@/api/misskey-client';
 import { ConnectInstanceView } from '@/components/ConnectInstanceView';
 import { FediverseCopilotDrawer } from '@/components/FediverseCopilotDrawer';
@@ -30,22 +30,21 @@ import {
   type ComposerDraftState,
 } from '@/components/NoteComposerBar';
 import { NotificationsView } from '@/components/NotificationsView';
+import {
+  createEmptyInstanceSessionState,
+  EMPTY_COMPOSER,
+  mergeNotesById,
+  restoreStagedDraftToComposer,
+  stageCopilotDraftToComposer,
+  type ActiveTab,
+  type InstanceSessionViewState,
+} from '@/misskey/session-state';
 import type { CopilotMode, SuggestedNoteDraft } from '@/nimi/fediverse-copilot';
-import { attachPassiveNimiLifecycle } from '@/nimi/runtime';
-import type { MisskeyHostConnectionInfo, MisskeyHostDraft } from '@/nimi-elements';
-
-type ActiveTab = 'home' | 'local' | 'notifications' | 'search' | 'drafts';
-
-const EMPTY_COMPOSER: ComposerDraftState = {
-  text: '',
-  cw: '',
-  cwEnabled: false,
-  visibility: 'public',
-  localOnly: false,
-  visibleUserIdsRaw: '',
-  replyToNote: null,
-  fromCopilot: false,
-};
+import { abortAllActiveNimiOperations, attachPassiveNimiLifecycle } from '@/nimi/runtime';
+import type {
+  MisskeyHostConnectionInfo,
+  MisskeyHostReconnectHint,
+} from '@/nimi-elements';
 
 function getInitialTheme(): 'light' | 'dark' {
   if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
@@ -54,39 +53,77 @@ function getInitialTheme(): 'light' | 'dark' {
   return 'light';
 }
 
+function isAbortError(cause: unknown): boolean {
+  return cause instanceof DOMException
+    ? cause.name === 'AbortError'
+    : cause instanceof Error && cause.name === 'AbortError';
+}
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
   const [bootLoading, setBootLoading] = useState(true);
   const [connection, setConnection] = useState<MisskeyHostConnectionInfo | null>(null);
+  const [reconnectHint, setReconnectHint] = useState<MisskeyHostReconnectHint | null>(null);
+  const [sessionOnlyBannerDismissed, setSessionOnlyBannerDismissed] = useState(false);
   const [switchingInstance, setSwitchingInstance] = useState(false);
 
-  const [me, setMe] = useState<MisskeyMeDetailed | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
-  const [homeNotes, setHomeNotes] = useState<MisskeyNote[]>([]);
-  const [localNotes, setLocalNotes] = useState<MisskeyNote[]>([]);
-  const [searchNotes, setSearchNotes] = useState<MisskeyNote[]>([]);
-  const [notifications, setNotifications] = useState<MisskeyNotification[]>([]);
-  const [stagedDrafts, setStagedDrafts] = useState<readonly MisskeyHostDraft[]>([]);
-
-  const [searchQuery, setSearchQuery] = useState('');
-  const [submittedQuery, setSubmittedQuery] = useState('');
+  const [view, setView] = useState<InstanceSessionViewState>(createEmptyInstanceSessionState);
   const [feedLoading, setFeedLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [feedError, setFeedError] = useState<string | null>(null);
-
-  const [composer, setComposer] = useState<ComposerDraftState>(EMPTY_COMPOSER);
   const [publishing, setPublishing] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
-  const [actionBanner, setActionBanner] = useState<string | null>(null);
-
-  const [copilotOpen, setCopilotOpen] = useState(false);
   const [copilotInitialMode, setCopilotInitialMode] = useState<CopilotMode>('digest');
-  const [copilotFocusedNote, setCopilotFocusedNote] = useState<MisskeyNote | null>(null);
+
+  const sessionEpochRef = useRef(0);
+  const feedAbortRef = useRef<AbortController | null>(null);
+  const actionBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const client = useMemo(
-    () => (connection ? createMisskeyClient(connection.proxyBaseUrl) : null),
+    () =>
+      connection
+        ? createMisskeyClient(connection.proxyBaseUrl, {
+            connectionId: connection.connectionId,
+          })
+        : null,
     [connection],
   );
+
+  const clearActionBannerTimer = useCallback(() => {
+    if (actionBannerTimerRef.current !== null) {
+      clearTimeout(actionBannerTimerRef.current);
+      actionBannerTimerRef.current = null;
+    }
+  }, []);
+
+  const showTransientBanner = useCallback(
+    (message: string, durationMs = 3500) => {
+      clearActionBannerTimer();
+      setView((prev) => ({ ...prev, actionBanner: message }));
+      actionBannerTimerRef.current = setTimeout(() => {
+        actionBannerTimerRef.current = null;
+        setView((prev) => ({ ...prev, actionBanner: null }));
+      }, durationMs);
+    },
+    [clearActionBannerTimer],
+  );
+
+  const abortInFlightInstanceRequests = useCallback(() => {
+    sessionEpochRef.current += 1;
+    feedAbortRef.current?.abort();
+    feedAbortRef.current = null;
+    clearActionBannerTimer();
+  }, [clearActionBannerTimer]);
+
+  const resetInstanceState = useCallback(() => {
+    abortInFlightInstanceRequests();
+    abortAllActiveNimiOperations();
+    setView(createEmptyInstanceSessionState());
+    setFeedLoading(false);
+    setLoadingMore(false);
+    setPublishing(false);
+    setSavingDraft(false);
+    setSessionOnlyBannerDismissed(false);
+  }, [abortInFlightInstanceRequests]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -102,9 +139,19 @@ export const App: React.FC = () => {
     return () => media.removeEventListener('change', onChange);
   }, []);
 
+  useEffect(() => () => abortInFlightInstanceRequests(), [abortInFlightInstanceRequests]);
+
   // Passively attach Nimi lifecycle listeners (NEVER prompts Nimi sign-in on startup).
   useEffect(() => {
-    return attachPassiveNimiLifecycle();
+    return attachPassiveNimiLifecycle({
+      onAccountSessionCleared: () => {
+        setView((prev) => ({
+          ...prev,
+          copilotOpen: false,
+          copilotFocusedNote: null,
+        }));
+      },
+    });
   }, []);
 
   // Global Alt+M shortcut to open/close Fediverse Copilot drawer on demand.
@@ -113,21 +160,32 @@ export const App: React.FC = () => {
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm') {
         if (!connection || switchingInstance) return;
         event.preventDefault();
-        setCopilotOpen((prev) => !prev);
+        setView((prev) => ({ ...prev, copilotOpen: !prev.copilotOpen }));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [connection, switchingInstance]);
 
-  // Restore persisted connection on startup (if previously configured by user).
+  // Restore persisted connection (or reconnect hint) on startup.
   useEffect(() => {
     let active = true;
     const loadConnection = async () => {
       try {
-        const saved = await window.misskeyNimiHost?.getConnection();
-        if (active && saved) {
-          setConnection(saved);
+        const host = window.misskeyNimiHost;
+        if (host) {
+          const [saved, hint] = await Promise.all([
+            host.getConnection(),
+            host.getReconnectHint ? host.getReconnectHint().catch(() => null) : Promise.resolve(null),
+          ]);
+          if (active) {
+            if (saved) {
+              setConnection(saved);
+              setReconnectHint(null);
+            } else if (hint) {
+              setReconnectHint(hint);
+            }
+          }
         }
       } catch {
         // Fresh unconfigured state
@@ -143,112 +201,192 @@ export const App: React.FC = () => {
 
   const refreshDrafts = useCallback(async () => {
     if (!window.misskeyNimiHost || !connection) return;
+    const capturedEpoch = sessionEpochRef.current;
     try {
       const list = await window.misskeyNimiHost.listDrafts();
-      setStagedDrafts(list);
+      if (sessionEpochRef.current !== capturedEpoch) return;
+      setView((prev) => ({ ...prev, stagedDrafts: list }));
     } catch {
       // Ignore transient draft read errors
     }
   }, [connection]);
 
   const loadActiveView = useCallback(
-    async (tab: ActiveTab, opts?: { readonly queryOverride?: string; readonly append?: boolean }) => {
+    async (
+      tab: ActiveTab,
+      opts?: { readonly queryOverride?: string; readonly append?: boolean },
+    ) => {
       if (!client) return;
       const append = Boolean(opts?.append);
+      feedAbortRef.current?.abort();
+      const controller = new AbortController();
+      feedAbortRef.current = controller;
+      const capturedEpoch = sessionEpochRef.current;
+
       if (append) {
         setLoadingMore(true);
       } else {
         setFeedLoading(true);
       }
-      setFeedError(null);
+      setView((prev) => ({ ...prev, feedError: null }));
 
       try {
         if (tab === 'home') {
-          const untilId = append && homeNotes.length > 0 ? homeNotes[homeNotes.length - 1]?.id : undefined;
-          const items = await client.getHomeTimeline({ limit: 25, untilId });
-          setHomeNotes((prev) => (append ? mergeNotesById(prev, items) : items));
+          const untilId =
+            append && view.homeNotes.length > 0
+              ? view.homeNotes[view.homeNotes.length - 1]?.id
+              : undefined;
+          const items = await client.getHomeTimeline({
+            limit: 25,
+            untilId,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted || sessionEpochRef.current !== capturedEpoch) return;
+          setView((prev) => ({
+            ...prev,
+            homeNotes: append ? mergeNotesById(prev.homeNotes, items) : items,
+          }));
         } else if (tab === 'local') {
           const untilId =
-            append && localNotes.length > 0 ? localNotes[localNotes.length - 1]?.id : undefined;
-          const items = await client.getLocalTimeline({ limit: 25, untilId });
-          setLocalNotes((prev) => (append ? mergeNotesById(prev, items) : items));
+            append && view.localNotes.length > 0
+              ? view.localNotes[view.localNotes.length - 1]?.id
+              : undefined;
+          const items = await client.getLocalTimeline({
+            limit: 25,
+            untilId,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted || sessionEpochRef.current !== capturedEpoch) return;
+          setView((prev) => ({
+            ...prev,
+            localNotes: append ? mergeNotesById(prev.localNotes, items) : items,
+          }));
         } else if (tab === 'notifications') {
           const untilId =
-            append && notifications.length > 0
-              ? notifications[notifications.length - 1]?.id
+            append && view.notifications.length > 0
+              ? view.notifications[view.notifications.length - 1]?.id
               : undefined;
-          const items = await client.getNotifications({ limit: 30, untilId });
-          setNotifications((prev) => (append ? [...prev, ...items] : items));
+          const items = await client.getNotifications({
+            limit: 30,
+            untilId,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted || sessionEpochRef.current !== capturedEpoch) return;
+          setView((prev) => ({
+            ...prev,
+            notifications: append ? [...prev.notifications, ...items] : items,
+          }));
         } else if (tab === 'search') {
-          const query = (opts?.queryOverride ?? submittedQuery).trim();
+          const query = (opts?.queryOverride ?? view.submittedQuery).trim();
           if (!query) {
-            setSearchNotes([]);
+            setView((prev) => ({ ...prev, searchNotes: [] }));
             return;
           }
-          const offset = append ? searchNotes.length : 0;
-          const items = await client.searchNotes({ query, limit: 25, offset });
-          setSearchNotes((prev) => (append ? mergeNotesById(prev, items) : items));
+          const offset = append ? view.searchNotes.length : 0;
+          const items = await client.searchNotes({
+            query,
+            limit: 25,
+            offset,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted || sessionEpochRef.current !== capturedEpoch) return;
+          setView((prev) => ({
+            ...prev,
+            searchNotes: append ? mergeNotesById(prev.searchNotes, items) : items,
+          }));
         } else if (tab === 'drafts') {
           await refreshDrafts();
         }
       } catch (cause) {
-        setFeedError(cause instanceof Error ? cause.message : String(cause));
+        if (
+          controller.signal.aborted ||
+          sessionEpochRef.current !== capturedEpoch ||
+          isAbortError(cause)
+        ) {
+          return;
+        }
+        setView((prev) => ({
+          ...prev,
+          feedError: cause instanceof Error ? cause.message : String(cause),
+        }));
       } finally {
-        setFeedLoading(false);
-        setLoadingMore(false);
+        if (sessionEpochRef.current === capturedEpoch) {
+          setFeedLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [client, homeNotes, localNotes, notifications, refreshDrafts, searchNotes.length, submittedQuery],
+    [
+      client,
+      refreshDrafts,
+      view.homeNotes,
+      view.localNotes,
+      view.notifications,
+      view.searchNotes.length,
+      view.submittedQuery,
+    ],
   );
 
   // Load account details, Home timeline, and staged drafts when connected.
   useEffect(() => {
     if (!client || !connection) {
-      setMe(null);
-      setHomeNotes([]);
-      setLocalNotes([]);
-      setSearchNotes([]);
-      setNotifications([]);
-      setStagedDrafts([]);
+      resetInstanceState();
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    feedAbortRef.current?.abort();
+    feedAbortRef.current = controller;
+    const capturedEpoch = sessionEpochRef.current;
+
     setFeedLoading(true);
-    setFeedError(null);
+    setView((prev) => ({ ...prev, feedError: null }));
 
     void Promise.all([
-      client.getMe().catch(() => null),
-      client.getHomeTimeline({ limit: 25 }),
+      client.getMe({ signal: controller.signal }).catch(() => null),
+      client.getHomeTimeline({ limit: 25, signal: controller.signal }),
       window.misskeyNimiHost?.listDrafts().catch(() => []),
     ])
       .then(([profile, timeline, drafts]) => {
-        if (cancelled) return;
-        if (profile) setMe(profile);
-        setHomeNotes(timeline);
-        if (drafts) setStagedDrafts(drafts);
+        if (controller.signal.aborted || sessionEpochRef.current !== capturedEpoch) return;
+        setView((prev) => ({
+          ...prev,
+          me: profile,
+          homeNotes: timeline,
+          stagedDrafts: drafts ?? [],
+        }));
       })
       .catch((cause) => {
-        if (cancelled) return;
-        setFeedError(cause instanceof Error ? cause.message : String(cause));
+        if (
+          controller.signal.aborted ||
+          sessionEpochRef.current !== capturedEpoch ||
+          isAbortError(cause)
+        ) {
+          return;
+        }
+        setView((prev) => ({
+          ...prev,
+          feedError: cause instanceof Error ? cause.message : String(cause),
+        }));
       })
       .finally(() => {
-        if (!cancelled) setFeedLoading(false);
+        if (!controller.signal.aborted && sessionEpochRef.current === capturedEpoch) {
+          setFeedLoading(false);
+        }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [client, connection]);
+  }, [client, connection, resetInstanceState]);
 
   const handleTabChange = (next: ActiveTab) => {
-    setActiveTab(next);
-    setFeedError(null);
-    if (next === 'home' && homeNotes.length === 0) {
+    setView((prev) => ({ ...prev, activeTab: next, feedError: null }));
+    if (next === 'home' && view.homeNotes.length === 0) {
       void loadActiveView('home');
-    } else if (next === 'local' && localNotes.length === 0) {
+    } else if (next === 'local' && view.localNotes.length === 0) {
       void loadActiveView('local');
-    } else if (next === 'notifications' && notifications.length === 0) {
+    } else if (next === 'notifications' && view.notifications.length === 0) {
       void loadActiveView('notifications');
     } else if (next === 'drafts') {
       void refreshDrafts();
@@ -256,64 +394,83 @@ export const App: React.FC = () => {
   };
 
   const handlePublishNote = async () => {
-    if (!client || !composer.text.trim()) return;
+    if (!client || !view.composer.text.trim()) return;
+    const capturedEpoch = sessionEpochRef.current;
     setPublishing(true);
-    setFeedError(null);
-    setActionBanner(null);
+    setView((prev) => ({ ...prev, feedError: null, actionBanner: null }));
 
     try {
       const visibleUserIds =
-        composer.visibility === 'specified'
-          ? composer.visibleUserIdsRaw
+        view.composer.visibility === 'specified'
+          ? view.composer.visibleUserIdsRaw
               .split(',')
               .map((s) => s.trim())
               .filter(Boolean)
           : undefined;
 
       const { createdNote } = await client.createNote({
-        text: composer.text.trim(),
-        cw: composer.cwEnabled && composer.cw.trim() ? composer.cw.trim() : null,
-        visibility: composer.visibility,
-        localOnly: composer.localOnly,
-        replyId: composer.replyToNote?.id ?? null,
+        text: view.composer.text.trim(),
+        cw: view.composer.cwEnabled && view.composer.cw.trim() ? view.composer.cw.trim() : null,
+        visibility: view.composer.visibility,
+        localOnly: view.composer.localOnly,
+        replyId: view.composer.replyToNote?.id ?? view.composer.replyId ?? null,
         visibleUserIds,
       });
 
-      setHomeNotes((prev) => [createdNote, ...prev.filter((n) => n.id !== createdNote.id)]);
-      if (composer.visibility === 'public') {
-        setLocalNotes((prev) =>
-          prev.length > 0 ? [createdNote, ...prev.filter((n) => n.id !== createdNote.id)] : prev,
-        );
-      }
-      setComposer(EMPTY_COMPOSER);
-      setActionBanner(`Note published to ${connection?.instanceName || connection?.serverOrigin}.`);
-      setTimeout(() => setActionBanner(null), 3500);
+      if (sessionEpochRef.current !== capturedEpoch) return;
+
+      const wasPublic = view.composer.visibility === 'public';
+      setView((prev) => ({
+        ...prev,
+        homeNotes: [createdNote, ...prev.homeNotes.filter((n) => n.id !== createdNote.id)],
+        localNotes:
+          wasPublic && prev.localNotes.length > 0
+            ? [createdNote, ...prev.localNotes.filter((n) => n.id !== createdNote.id)]
+            : prev.localNotes,
+        composer: { ...EMPTY_COMPOSER },
+      }));
+      showTransientBanner(
+        `Note published to ${connection?.instanceName || connection?.serverOrigin}.`,
+      );
     } catch (cause) {
-      setFeedError(cause instanceof Error ? cause.message : String(cause));
+      if (sessionEpochRef.current !== capturedEpoch) return;
+      setView((prev) => ({
+        ...prev,
+        feedError: cause instanceof Error ? cause.message : String(cause),
+      }));
     } finally {
-      setPublishing(false);
+      if (sessionEpochRef.current === capturedEpoch) {
+        setPublishing(false);
+      }
     }
   };
 
   const handleSaveLocalDraft = async () => {
-    if (!window.misskeyNimiHost || !composer.text.trim()) return;
+    if (!window.misskeyNimiHost || !view.composer.text.trim()) return;
+    const capturedEpoch = sessionEpochRef.current;
     setSavingDraft(true);
-    setFeedError(null);
+    setView((prev) => ({ ...prev, feedError: null }));
     try {
       await window.misskeyNimiHost.saveDraft({
-        text: composer.text.trim(),
-        cw: composer.cwEnabled && composer.cw.trim() ? composer.cw.trim() : null,
-        visibility: composer.visibility,
-        localOnly: composer.localOnly,
-        replyId: composer.replyToNote?.id ?? null,
+        text: view.composer.text.trim(),
+        cw: view.composer.cwEnabled && view.composer.cw.trim() ? view.composer.cw.trim() : null,
+        visibility: view.composer.visibility,
+        localOnly: view.composer.localOnly,
+        replyId: view.composer.replyToNote?.id ?? view.composer.replyId ?? null,
       });
+      if (sessionEpochRef.current !== capturedEpoch) return;
       await refreshDrafts();
-      setActionBanner('Draft staged locally (not published to server).');
-      setTimeout(() => setActionBanner(null), 3000);
+      showTransientBanner('Draft staged locally (not published to server).', 3000);
     } catch (cause) {
-      setFeedError(cause instanceof Error ? cause.message : String(cause));
+      if (sessionEpochRef.current !== capturedEpoch) return;
+      setView((prev) => ({
+        ...prev,
+        feedError: cause instanceof Error ? cause.message : String(cause),
+      }));
     } finally {
-      setSavingDraft(false);
+      if (sessionEpochRef.current === capturedEpoch) {
+        setSavingDraft(false);
+      }
     }
   };
 
@@ -325,13 +482,16 @@ export const App: React.FC = () => {
 
   const handleReact = async (noteId: string, reaction: string, alreadyMine: boolean) => {
     if (!client) return;
-    setFeedError(null);
+    const capturedEpoch = sessionEpochRef.current;
+    setView((prev) => ({ ...prev, feedError: null }));
     try {
       if (alreadyMine) {
         await client.deleteReaction(noteId);
       } else {
         await client.createReaction(noteId, reaction);
       }
+      if (sessionEpochRef.current !== capturedEpoch) return;
+
       const updateList = (list: MisskeyNote[]): MisskeyNote[] =>
         list.map((item) => {
           const targetId = item.renote && !item.text ? item.renote.id : item.id;
@@ -359,68 +519,83 @@ export const App: React.FC = () => {
           return applyReaction(item);
         });
 
-      setHomeNotes(updateList);
-      setLocalNotes(updateList);
-      setSearchNotes(updateList);
+      setView((prev) => ({
+        ...prev,
+        homeNotes: updateList(prev.homeNotes),
+        localNotes: updateList(prev.localNotes),
+        searchNotes: updateList(prev.searchNotes),
+      }));
     } catch (cause) {
-      setFeedError(cause instanceof Error ? cause.message : String(cause));
+      if (sessionEpochRef.current !== capturedEpoch) return;
+      setView((prev) => ({
+        ...prev,
+        feedError: cause instanceof Error ? cause.message : String(cause),
+      }));
     }
   };
 
   const handleSearchSubmit = (event: React.FormEvent) => {
     event.preventDefault();
-    const q = searchQuery.trim();
+    const q = view.searchQuery.trim();
     if (!q) return;
-    setSubmittedQuery(q);
-    setActiveTab('search');
+    setView((prev) => ({ ...prev, submittedQuery: q, activeTab: 'search' }));
     void loadActiveView('search', { queryOverride: q });
   };
 
   const handleHashtagClick = (tag: string) => {
     const query = `#${tag}`;
-    setSearchQuery(query);
-    setSubmittedQuery(query);
-    setActiveTab('search');
+    setView((prev) => ({
+      ...prev,
+      searchQuery: query,
+      submittedQuery: query,
+      activeTab: 'search',
+    }));
     void loadActiveView('search', { queryOverride: query });
   };
 
   const handleDisconnect = async () => {
-    await window.misskeyNimiHost?.disconnect();
+    resetInstanceState();
     setConnection(null);
+    setReconnectHint(null);
     setSwitchingInstance(false);
-    setComposer(EMPTY_COMPOSER);
-    setCopilotOpen(false);
-    setCopilotFocusedNote(null);
+    await window.misskeyNimiHost?.disconnect();
+  };
+
+  const handleConnected = (nextConn: MisskeyHostConnectionInfo) => {
+    resetInstanceState();
+    setReconnectHint(null);
+    setConnection(nextConn);
+    setSwitchingInstance(false);
+  };
+
+  const handleComposerChange = (next: ComposerDraftState) => {
+    setView((prev) => ({ ...prev, composer: next }));
   };
 
   const handleLoadCopilotDraft = (suggested: SuggestedNoteDraft) => {
-    setComposer((prev) => ({
+    setView((prev) => ({
       ...prev,
-      text: suggested.text,
-      cw: suggested.cw ?? '',
-      cwEnabled: Boolean(suggested.cw),
-      visibility: suggested.visibility,
-      fromCopilot: true,
+      composer: stageCopilotDraftToComposer(prev.composer, suggested),
     }));
   };
 
   const activeNotes: readonly MisskeyNote[] =
-    activeTab === 'local'
-      ? localNotes
-      : activeTab === 'search'
-        ? searchNotes
-        : homeNotes;
+    view.activeTab === 'local'
+      ? view.localNotes
+      : view.activeTab === 'search'
+        ? view.searchNotes
+        : view.homeNotes;
 
   const activeFeedLabel =
-    activeTab === 'home'
+    view.activeTab === 'home'
       ? 'Home Timeline'
-      : activeTab === 'local'
+      : view.activeTab === 'local'
         ? 'Local Timeline'
-        : activeTab === 'notifications'
+        : view.activeTab === 'notifications'
           ? 'Notifications'
-          : activeTab === 'search'
-            ? submittedQuery
-              ? `Search: ${submittedQuery}`
+          : view.activeTab === 'search'
+            ? view.submittedQuery
+              ? `Search: ${view.submittedQuery}`
               : 'Search Notes'
             : 'Staged Drafts';
 
@@ -435,23 +610,21 @@ export const App: React.FC = () => {
   if (!connection || switchingInstance) {
     return (
       <ConnectInstanceView
-        initialServerUrl={connection?.serverUrl ?? ''}
-        onConnected={(nextConn) => {
-          setConnection(nextConn);
-          setSwitchingInstance(false);
-          setActiveTab('home');
-        }}
+        initialServerUrl={connection?.serverUrl ?? reconnectHint?.serverUrl ?? ''}
+        reconnectHint={!connection ? reconnectHint : null}
+        onConnected={handleConnected}
         onCancelSwitch={connection ? () => setSwitchingInstance(false) : undefined}
       />
     );
   }
 
   const maxNoteTextLength = connection.maxNoteTextLength || 3000;
-  const activeUsername = me?.username || connection.username || 'user';
-  const activeDisplayName = me?.name?.trim() || connection.userDisplayName || activeUsername;
+  const activeUsername = view.me?.username || connection.username || 'user';
+  const activeDisplayName =
+    view.me?.name?.trim() || connection.userDisplayName || activeUsername;
 
   return (
-    <div className="min-h-screen flex">
+    <div key={connection.connectionId} className="min-h-screen flex">
       {/* Sidebar */}
       <aside
         className="w-64 shrink-0 hidden md:flex flex-col p-4 sticky top-0 h-screen"
@@ -482,13 +655,13 @@ export const App: React.FC = () => {
               { id: 'search', label: 'Search Notes', icon: Search },
               {
                 id: 'drafts',
-                label: `Staged Drafts${stagedDrafts.length > 0 ? ` (${stagedDrafts.length})` : ''}`,
+                label: `Staged Drafts${view.stagedDrafts.length > 0 ? ` (${view.stagedDrafts.length})` : ''}`,
                 icon: FileEdit,
               },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
-            const active = activeTab === item.id;
+            const active = view.activeTab === item.id;
             return (
               <button
                 key={item.id}
@@ -524,13 +697,13 @@ export const App: React.FC = () => {
             <div className="text-[11px] font-mono truncate" style={{ color: 'var(--mk-fg-muted)' }}>
               @{activeUsername}
             </div>
-            {me && (
+            {view.me && (
               <div
                 className="flex items-center gap-2.5 mt-1.5 text-[11px] tabular-nums"
                 style={{ color: 'var(--mk-fg-secondary)' }}
               >
-                <span>{me.notesCount ?? 0} notes</span>
-                <span>{me.followersCount ?? 0} followers</span>
+                <span>{view.me.notesCount ?? 0} notes</span>
+                <span>{view.me.followersCount ?? 0} followers</span>
               </div>
             )}
           </div>
@@ -570,10 +743,10 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
-            {activeTab !== 'drafts' && (
+            {view.activeTab !== 'drafts' && (
               <button
                 type="button"
-                onClick={() => void loadActiveView(activeTab)}
+                onClick={() => void loadActiveView(view.activeTab)}
                 disabled={feedLoading}
                 aria-label="Refresh feed"
                 className="mk-btn-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
@@ -587,7 +760,7 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => {
                 setCopilotInitialMode('digest');
-                setCopilotOpen(true);
+                setView((prev) => ({ ...prev, copilotOpen: true }));
               }}
               className="mk-btn-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
               style={{ color: 'var(--mk-accent-deep)' }}
@@ -619,7 +792,7 @@ export const App: React.FC = () => {
               { id: 'local', label: 'Local' },
               { id: 'notifications', label: 'Alerts' },
               { id: 'search', label: 'Search' },
-              { id: 'drafts', label: `Drafts (${stagedDrafts.length})` },
+              { id: 'drafts', label: `Drafts (${view.stagedDrafts.length})` },
             ] as const
           ).map((item) => (
             <button
@@ -629,8 +802,9 @@ export const App: React.FC = () => {
               className="px-3 py-1.5 rounded-xl text-xs font-semibold border-0 cursor-pointer shrink-0"
               style={{
                 backgroundColor:
-                  activeTab === item.id ? 'var(--mk-accent-soft)' : 'transparent',
-                color: activeTab === item.id ? 'var(--mk-accent-deep)' : 'var(--mk-fg-secondary)',
+                  view.activeTab === item.id ? 'var(--mk-accent-soft)' : 'transparent',
+                color:
+                  view.activeTab === item.id ? 'var(--mk-accent-deep)' : 'var(--mk-fg-secondary)',
               }}
             >
               {item.label}
@@ -639,22 +813,54 @@ export const App: React.FC = () => {
         </div>
 
         <main className="w-full max-w-3xl mx-auto px-4 py-5 flex-1">
+          {connection.sessionOnly && !sessionOnlyBannerDismissed && (
+            <div
+              role="status"
+              className="mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-center justify-between gap-2"
+              style={{
+                backgroundColor: 'var(--mk-warn-soft)',
+                color: 'var(--mk-warn)',
+                border: '1px solid color-mix(in srgb, var(--mk-warn) 35%, transparent)',
+              }}
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  OS credential encryption is unavailable — your Misskey API token is kept in
+                  session-only memory and was not written to disk.
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSessionOnlyBannerDismissed(true)}
+                aria-label="Dismiss session-only notice"
+                className="p-0.5 rounded cursor-pointer border-0 bg-transparent shrink-0"
+                style={{ color: 'var(--mk-warn)' }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <NoteComposerBar
-            draft={composer}
+            draft={view.composer}
             maxNoteTextLength={maxNoteTextLength}
             publishing={publishing}
             savingDraft={savingDraft}
-            onChange={setComposer}
+            onChange={handleComposerChange}
             onPublish={() => void handlePublishNote()}
             onSaveDraft={() => void handleSaveLocalDraft()}
             onOpenCopilotDraft={() => {
               setCopilotInitialMode('draft');
-              setCopilotFocusedNote(composer.replyToNote);
-              setCopilotOpen(true);
+              setView((prev) => ({
+                ...prev,
+                copilotFocusedNote: prev.composer.replyToNote,
+                copilotOpen: true,
+              }));
             }}
           />
 
-          {actionBanner && (
+          {view.actionBanner && (
             <div
               className="mb-4 px-3.5 py-2.5 rounded-xl text-xs font-semibold"
               style={{
@@ -663,11 +869,11 @@ export const App: React.FC = () => {
                 border: '1px solid color-mix(in srgb, var(--mk-mint) 35%, transparent)',
               }}
             >
-              {actionBanner}
+              {view.actionBanner}
             </div>
           )}
 
-          {feedError && (
+          {view.feedError && (
             <div
               role="alert"
               className="mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2"
@@ -678,22 +884,22 @@ export const App: React.FC = () => {
               }}
             >
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{feedError}</span>
+              <span>{view.feedError}</span>
             </div>
           )}
 
-          {activeTab === 'search' && (
+          {view.activeTab === 'search' && (
             <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 mb-4">
               <input
                 type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                value={view.searchQuery}
+                onChange={(e) => setView((prev) => ({ ...prev, searchQuery: e.target.value }))}
                 placeholder="Search notes on your connected Misskey server…"
                 className="mk-input flex-1 rounded-xl px-3.5 py-2.5 text-sm"
               />
               <button
                 type="submit"
-                disabled={!searchQuery.trim() || feedLoading}
+                disabled={!view.searchQuery.trim() || feedLoading}
                 className="mk-btn-accent inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm border-0 cursor-pointer"
               >
                 <Search className="w-4 h-4" />
@@ -702,11 +908,11 @@ export const App: React.FC = () => {
             </form>
           )}
 
-          {activeTab === 'notifications' ? (
-            <NotificationsView notifications={notifications} loading={feedLoading} />
-          ) : activeTab === 'drafts' ? (
+          {view.activeTab === 'notifications' ? (
+            <NotificationsView notifications={view.notifications} loading={feedLoading} />
+          ) : view.activeTab === 'drafts' ? (
             <div className="space-y-3">
-              {stagedDrafts.length === 0 ? (
+              {view.stagedDrafts.length === 0 ? (
                 <div className="mk-glass-card rounded-2xl p-8 text-center">
                   <FileEdit
                     className="w-8 h-8 mx-auto mb-2"
@@ -722,7 +928,7 @@ export const App: React.FC = () => {
                   </p>
                 </div>
               ) : (
-                stagedDrafts.map((item) => (
+                view.stagedDrafts.map((item) => (
                   <div key={item.id} className="mk-glass-card rounded-2xl p-4 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold" style={{ color: 'var(--mk-accent-deep)' }}>
@@ -755,17 +961,11 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          setComposer({
-                            text: item.text,
-                            cw: item.cw ?? '',
-                            cwEnabled: Boolean(item.cw),
-                            visibility: item.visibility,
-                            localOnly: item.localOnly,
-                            visibleUserIdsRaw: '',
-                            replyToNote: null,
-                            fromCopilot: false,
-                          });
-                          setActiveTab('home');
+                          setView((prev) => ({
+                            ...prev,
+                            composer: restoreStagedDraftToComposer(item),
+                            activeTab: 'home',
+                          }));
                         }}
                         className="mk-btn-accent px-3 py-1.5 rounded-xl text-xs border-0 cursor-pointer"
                       >
@@ -791,7 +991,7 @@ export const App: React.FC = () => {
               ) : activeNotes.length === 0 ? (
                 <div className="mk-glass-card rounded-2xl p-8 text-center">
                   <p className="text-sm font-medium m-0" style={{ color: 'var(--mk-fg)' }}>
-                    {activeTab === 'search' && !submittedQuery
+                    {view.activeTab === 'search' && !view.submittedQuery
                       ? 'Enter keywords or a #hashtag to search your Misskey server.'
                       : 'No notes returned by the server for this view.'}
                   </p>
@@ -806,17 +1006,24 @@ export const App: React.FC = () => {
                       proxyBaseUrl={connection.proxyBaseUrl}
                       onReact={handleReact}
                       onReply={(target) => {
-                        setComposer((prev) => ({
+                        setView((prev) => ({
                           ...prev,
-                          replyToNote: target,
+                          composer: {
+                            ...prev.composer,
+                            replyToNote: target,
+                            replyId: target.id,
+                          },
                         }));
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
                       onSelectHashtag={handleHashtagClick}
                       onAskCopilot={(target) => {
-                        setCopilotFocusedNote(target);
                         setCopilotInitialMode('thread');
-                        setCopilotOpen(true);
+                        setView((prev) => ({
+                          ...prev,
+                          copilotFocusedNote: target,
+                          copilotOpen: true,
+                        }));
                       }}
                     />
                   ))}
@@ -825,7 +1032,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       disabled={loadingMore}
-                      onClick={() => void loadActiveView(activeTab, { append: true })}
+                      onClick={() => void loadActiveView(view.activeTab, { append: true })}
                       className="mk-btn-subtle inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer"
                     >
                       {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -840,12 +1047,13 @@ export const App: React.FC = () => {
       </div>
 
       <FediverseCopilotDrawer
-        open={copilotOpen}
+        key={connection.connectionId}
+        open={view.copilotOpen}
         initialMode={copilotInitialMode}
-        onClose={() => setCopilotOpen(false)}
+        onClose={() => setView((prev) => ({ ...prev, copilotOpen: false }))}
         notes={activeNotes}
-        focusedNote={copilotFocusedNote}
-        onClearFocusedNote={() => setCopilotFocusedNote(null)}
+        focusedNote={view.copilotFocusedNote}
+        onClearFocusedNote={() => setView((prev) => ({ ...prev, copilotFocusedNote: null }))}
         instanceName={connection.instanceName}
         maxNoteTextLength={maxNoteTextLength}
         activeFeedLabel={activeFeedLabel}
@@ -855,15 +1063,3 @@ export const App: React.FC = () => {
     </div>
   );
 };
-
-function mergeNotesById(existing: readonly MisskeyNote[], incoming: readonly MisskeyNote[]): MisskeyNote[] {
-  const seen = new Set(existing.map((n) => n.id));
-  const merged = [...existing];
-  for (const note of incoming) {
-    if (!seen.has(note.id)) {
-      seen.add(note.id);
-      merged.push(note);
-    }
-  }
-  return merged;
-}

@@ -1,5 +1,7 @@
 export type MisskeyNoteVisibility = 'public' | 'home' | 'followers' | 'specified';
 
+export const MISSKEY_CONNECTION_ID_HEADER = 'x-misskey-connection-id';
+
 export interface MisskeyInstanceMeta {
   readonly name: string | null;
   readonly shortName?: string | null;
@@ -89,6 +91,7 @@ export interface MisskeyTimelineRequest {
   readonly untilId?: string;
   readonly sinceId?: string;
   readonly withFiles?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export interface MisskeySearchNotesRequest {
@@ -96,6 +99,7 @@ export interface MisskeySearchNotesRequest {
   readonly limit?: number;
   readonly offset?: number;
   readonly host?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface MisskeyCreateNoteRequest {
@@ -106,6 +110,7 @@ export interface MisskeyCreateNoteRequest {
   readonly localOnly?: boolean;
   readonly replyId?: string | null;
   readonly renoteId?: string | null;
+  readonly signal?: AbortSignal;
 }
 
 export interface MisskeyCreateNoteResponse {
@@ -126,8 +131,9 @@ export class MisskeyApiError extends Error {
 
 export interface MisskeyClient {
   readonly proxyBaseUrl: string;
-  readonly getMeta: () => Promise<MisskeyInstanceMeta>;
-  readonly getMe: () => Promise<MisskeyMeDetailed>;
+  readonly connectionId?: string;
+  readonly getMeta: (opts?: { readonly signal?: AbortSignal }) => Promise<MisskeyInstanceMeta>;
+  readonly getMe: (opts?: { readonly signal?: AbortSignal }) => Promise<MisskeyMeDetailed>;
   readonly getHomeTimeline: (opts?: MisskeyTimelineRequest) => Promise<MisskeyNote[]>;
   readonly getLocalTimeline: (opts?: MisskeyTimelineRequest) => Promise<MisskeyNote[]>;
   readonly searchNotes: (opts: MisskeySearchNotesRequest) => Promise<MisskeyNote[]>;
@@ -138,7 +144,13 @@ export interface MisskeyClient {
     readonly limit?: number;
     readonly untilId?: string;
     readonly markAsRead?: boolean;
+    readonly signal?: AbortSignal;
   }) => Promise<MisskeyNotification[]>;
+}
+
+export interface MisskeyClientOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly connectionId?: string;
 }
 
 /**
@@ -172,22 +184,34 @@ export function formatUserHandle(user: Pick<MisskeyUserLite, 'username' | 'host'
 
 export function createMisskeyClient(
   proxyBaseUrl: string,
-  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  fetchImplOrOptions?: typeof fetch | MisskeyClientOptions,
 ): MisskeyClient {
+  const fetchImpl =
+    typeof fetchImplOrOptions === 'function'
+      ? fetchImplOrOptions
+      : (fetchImplOrOptions?.fetchImpl ?? globalThis.fetch.bind(globalThis));
+  const connectionId =
+    typeof fetchImplOrOptions === 'function' ? undefined : fetchImplOrOptions?.connectionId;
   const base = proxyBaseUrl.replace(/\/+$/u, '');
 
   async function postJson<T>(
     endpoint: string,
     body: Record<string, unknown>,
     expectEmpty = false,
+    signal?: AbortSignal,
   ): Promise<T> {
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    };
+    if (connectionId) {
+      headers[MISSKEY_CONNECTION_ID_HEADER] = connectionId;
+    }
     const res = await fetchImpl(`${base}${endpoint}`, {
       method: 'POST',
-      headers: {
-        accept: 'application/json',
-        'content-type': 'application/json',
-      },
+      headers,
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
 
     if (!res.ok) {
@@ -228,9 +252,15 @@ export function createMisskeyClient(
 
   return {
     proxyBaseUrl: base,
+    ...(connectionId ? { connectionId } : {}),
 
-    async getMeta(): Promise<MisskeyInstanceMeta> {
-      const raw = await postJson<Record<string, unknown>>('/api/meta', { detail: false });
+    async getMeta(opts?: { readonly signal?: AbortSignal }): Promise<MisskeyInstanceMeta> {
+      const raw = await postJson<Record<string, unknown>>(
+        '/api/meta',
+        { detail: false },
+        false,
+        opts?.signal,
+      );
       const maxLen =
         typeof raw?.maxNoteTextLength === 'number' &&
         Number.isFinite(raw.maxNoteTextLength) &&
@@ -250,8 +280,8 @@ export function createMisskeyClient(
       };
     },
 
-    getMe(): Promise<MisskeyMeDetailed> {
-      return postJson<MisskeyMeDetailed>('/api/i', {});
+    getMe(opts?: { readonly signal?: AbortSignal }): Promise<MisskeyMeDetailed> {
+      return postJson<MisskeyMeDetailed>('/api/i', {}, false, opts?.signal);
     },
 
     getHomeTimeline(opts: MisskeyTimelineRequest = {}): Promise<MisskeyNote[]> {
@@ -261,7 +291,7 @@ export function createMisskeyClient(
       if (opts.untilId) payload.untilId = opts.untilId;
       if (opts.sinceId) payload.sinceId = opts.sinceId;
       if (opts.withFiles !== undefined) payload.withFiles = opts.withFiles;
-      return postJson<MisskeyNote[]>('/api/notes/timeline', payload);
+      return postJson<MisskeyNote[]>('/api/notes/timeline', payload, false, opts.signal);
     },
 
     getLocalTimeline(opts: MisskeyTimelineRequest = {}): Promise<MisskeyNote[]> {
@@ -271,7 +301,7 @@ export function createMisskeyClient(
       if (opts.untilId) payload.untilId = opts.untilId;
       if (opts.sinceId) payload.sinceId = opts.sinceId;
       if (opts.withFiles !== undefined) payload.withFiles = opts.withFiles;
-      return postJson<MisskeyNote[]>('/api/notes/local-timeline', payload);
+      return postJson<MisskeyNote[]>('/api/notes/local-timeline', payload, false, opts.signal);
     },
 
     searchNotes(opts: MisskeySearchNotesRequest): Promise<MisskeyNote[]> {
@@ -281,7 +311,7 @@ export function createMisskeyClient(
       };
       if (opts.offset !== undefined) payload.offset = opts.offset;
       if (opts.host) payload.host = opts.host;
-      return postJson<MisskeyNote[]>('/api/notes/search', payload);
+      return postJson<MisskeyNote[]>('/api/notes/search', payload, false, opts.signal);
     },
 
     createNote(input: MisskeyCreateNoteRequest): Promise<MisskeyCreateNoteResponse> {
@@ -308,7 +338,12 @@ export function createMisskeyClient(
       ) {
         payload.visibleUserIds = [...input.visibleUserIds];
       }
-      return postJson<MisskeyCreateNoteResponse>('/api/notes/create', payload);
+      return postJson<MisskeyCreateNoteResponse>(
+        '/api/notes/create',
+        payload,
+        false,
+        input.signal,
+      );
     },
 
     async createReaction(noteId: string, reaction: string): Promise<void> {
@@ -320,14 +355,19 @@ export function createMisskeyClient(
     },
 
     getNotifications(
-      opts: { readonly limit?: number; readonly untilId?: string; readonly markAsRead?: boolean } = {},
+      opts: {
+        readonly limit?: number;
+        readonly untilId?: string;
+        readonly markAsRead?: boolean;
+        readonly signal?: AbortSignal;
+      } = {},
     ): Promise<MisskeyNotification[]> {
       const payload: Record<string, unknown> = {
         limit: opts.limit ?? 25,
       };
       if (opts.untilId) payload.untilId = opts.untilId;
       if (opts.markAsRead !== undefined) payload.markAsRead = opts.markAsRead;
-      return postJson<MisskeyNotification[]>('/api/i/notifications', payload);
+      return postJson<MisskeyNotification[]>('/api/i/notifications', payload, false, opts.signal);
     },
   };
 }

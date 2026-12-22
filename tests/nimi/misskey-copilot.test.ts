@@ -1,6 +1,7 @@
 import type { NimiLocalAppTextTurnEvent, NimiLocalAppTextTurnInput } from '@nimiplatform/sdk/app';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { MisskeyNote } from '@/api/misskey-client';
+import { EMPTY_COMPOSER, stageCopilotDraftToComposer } from '@/misskey/session-state';
 import {
   buildFediverseCopilotContext,
   buildFediverseCopilotMessages,
@@ -175,5 +176,65 @@ describe('Misskey AI Fediverse Copilot (composer slot)', () => {
     });
 
     expect(outcome.status).toBe('connection-required');
+  });
+
+  it('stops strictly at staging a composer draft and NEVER triggers network publishing without explicit user confirmation', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const fakeRequireRuntime: RequireRuntimeFn = async () =>
+        ({
+          ok: true,
+          scope: {
+            signal: new AbortController().signal,
+            client: {
+              ai: {
+                text: {
+                  async streamTurn() {
+                    async function* generate(): AsyncGenerator<NimiLocalAppTextTurnEvent> {
+                      yield {
+                        type: 'delta',
+                        text: '```json\n{"text":"Drafted note for review only","cw":"AI Draft","visibility":"home"}\n```',
+                      } as NimiLocalAppTextTurnEvent;
+                      yield { type: 'completed' } as NimiLocalAppTextTurnEvent;
+                    }
+                    const iter = generate();
+                    return {
+                      [Symbol.asyncIterator]: () => iter,
+                      cancel: async () => undefined,
+                    };
+                  },
+                },
+              },
+            },
+          },
+        }) as Awaited<ReturnType<RequireRuntimeFn>>;
+
+      const outcome = await runFediverseCopilot({
+        mode: 'draft',
+        notes: LIVE_NOTES,
+        focusedNote: LIVE_NOTES[0],
+        maxNoteTextLength: 500,
+        activeFeedLabel: 'Home Timeline',
+        requireRuntimeFn: fakeRequireRuntime,
+      });
+
+      expect(outcome.status).toBe('completed');
+      expect(outcome.status === 'completed' && outcome.suggestedDraft).toBeTruthy();
+
+      if (outcome.status === 'completed' && outcome.suggestedDraft) {
+        const nextComposer = stageCopilotDraftToComposer(EMPTY_COMPOSER, outcome.suggestedDraft);
+        expect(nextComposer.text).toBe('Drafted note for review only');
+        expect(nextComposer.cw).toBe('AI Draft');
+        expect(nextComposer.cwEnabled).toBe(true);
+        expect(nextComposer.visibility).toBe('home');
+        expect(nextComposer.replyId).toBe('note-101');
+        expect(nextComposer.fromCopilot).toBe(true);
+      }
+
+      // Strictly zero external fetch / /api/notes/create calls during AI drafting or staging
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

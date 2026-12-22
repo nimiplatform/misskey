@@ -25,6 +25,7 @@ export interface ComposerDraftState {
   readonly localOnly: boolean;
   readonly visibleUserIdsRaw: string;
   readonly replyToNote: MisskeyNote | null;
+  readonly replyId?: string | null;
   readonly fromCopilot?: boolean;
 }
 
@@ -88,7 +89,7 @@ export const NoteComposerBar: React.FC<NoteComposerBarProps> = ({
         borderColor: focused ? 'var(--mk-accent)' : 'var(--mk-divider)',
       }}
     >
-      {draft.replyToNote && (
+      {(draft.replyToNote || draft.replyId) && (
         <div
           className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs mb-3"
           style={{
@@ -97,12 +98,20 @@ export const NoteComposerBar: React.FC<NoteComposerBarProps> = ({
           }}
         >
           <span className="truncate">
-            Replying to <strong>{formatUserHandle(draft.replyToNote.user)}</strong>:{' '}
-            {(draft.replyToNote.text ?? '').slice(0, 90)}
+            {draft.replyToNote ? (
+              <>
+                Replying to <strong>{formatUserHandle(draft.replyToNote.user)}</strong>:{' '}
+                {(draft.replyToNote.text ?? '').slice(0, 90)}
+              </>
+            ) : (
+              <>
+                Replying to note <code className="font-mono">{draft.replyId}</code>
+              </>
+            )}
           </span>
           <button
             type="button"
-            onClick={() => onChange({ ...draft, replyToNote: null })}
+            onClick={() => onChange({ ...draft, replyToNote: null, replyId: null })}
             aria-label="Cancel reply"
             className="p-0.5 rounded cursor-pointer border-0 bg-transparent"
             style={{ color: 'var(--mk-fg-muted)' }}

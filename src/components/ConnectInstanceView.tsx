@@ -13,21 +13,35 @@ import {
 import { MisskeyBrandMark } from './MisskeyBrandMark';
 import type {
   MisskeyHostConnectionInfo,
+  MisskeyHostReconnectHint,
   MisskeyHostVerifiedInfo,
 } from '@/nimi-elements';
 
 interface ConnectInstanceViewProps {
   readonly initialServerUrl?: string;
+  readonly reconnectHint?: MisskeyHostReconnectHint | null;
   readonly onConnected: (connection: MisskeyHostConnectionInfo) => void;
   readonly onCancelSwitch?: () => void;
 }
 
+function formatReconnectNotice(hint: MisskeyHostReconnectHint): string {
+  switch (hint.reason) {
+    case 'legacy-plaintext-purged':
+      return 'A previously stored unencrypted API token was removed for security. Re-enter your Misskey API token to reconnect.';
+    case 'encryption-unavailable':
+      return 'Your saved API token could not be decrypted because OS credential encryption is unavailable. Re-enter your token to connect for this session.';
+    case 'session-only-reconnect':
+      return 'Your previous connection was session-only (API token was not written to disk). Re-enter your Misskey API token to reconnect.';
+  }
+}
+
 export const ConnectInstanceView: React.FC<ConnectInstanceViewProps> = ({
   initialServerUrl = '',
+  reconnectHint = null,
   onConnected,
   onCancelSwitch,
 }) => {
-  const [serverUrl, setServerUrl] = useState(initialServerUrl);
+  const [serverUrl, setServerUrl] = useState(initialServerUrl || reconnectHint?.serverUrl || '');
   const [apiToken, setApiToken] = useState('');
   const [showToken, setShowToken] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -118,6 +132,21 @@ export const ConnectInstanceView: React.FC<ConnectInstanceViewProps> = ({
         </div>
 
         <form onSubmit={handleConnect} className="space-y-4">
+          {reconnectHint && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 p-3 rounded-xl text-xs"
+              style={{
+                backgroundColor: 'var(--mk-warn-soft)',
+                color: 'var(--mk-warn)',
+                border: '1px solid color-mix(in srgb, var(--mk-warn) 35%, transparent)',
+              }}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="leading-relaxed">{formatReconnectNotice(reconnectHint)}</div>
+            </div>
+          )}
+
           <div>
             <label
               htmlFor="misskey-server-url"
@@ -274,9 +303,10 @@ export const ConnectInstanceView: React.FC<ConnectInstanceViewProps> = ({
         >
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--mk-accent)' }} />
           <p className="m-0 leading-relaxed">
-            Your Bearer token is stored locally inside the desktop host profile (encrypted via OS
-            keychain when available) and attached exclusively by the scoped main-process proxy only
-            for this configured origin. No local server or fake demo posts are bundled.
+            Your Bearer token is encrypted via OS keychain (Electron safeStorage) when available
+            and never saved in plaintext; if OS encryption is unavailable, it stays in session-only
+            memory. Auth is attached exclusively by the scoped main-process proxy bound to this
+            configured origin and session.
           </p>
         </div>
       </div>

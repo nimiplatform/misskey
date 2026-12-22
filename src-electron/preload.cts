@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('misskeyNimiHost', {
   deleteDraft: (payload: { id: string }) => ipcRenderer.invoke('misskey:delete-draft', payload),
   disconnect: () => ipcRenderer.invoke('misskey:disconnect'),
   getConnection: () => ipcRenderer.invoke('misskey:get-connection'),
+  getReconnectHint: () => ipcRenderer.invoke('misskey:get-reconnect-hint'),
   listDrafts: () => ipcRenderer.invoke('misskey:list-drafts'),
   saveDraft: (payload: {
     text: string;

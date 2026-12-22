@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const MISSKEY_PROXY_PREFIX = '/_misskey_proxy';
 export const INTERNAL_MISSKEY_COMPANION_ORIGIN = 'https://misskey.invalid';
+export const MISSKEY_CONNECTION_ID_HEADER = 'x-misskey-connection-id';
 export const DEFAULT_MAX_NOTE_TEXT_LENGTH = 3000;
 
 export type MisskeyNoteVisibility = 'public' | 'home' | 'followers' | 'specified';
@@ -23,6 +24,82 @@ function hasControlChars(value: string): boolean {
     }
   }
   return false;
+}
+
+const fileOperationQueues = new Map<string, Promise<void>>();
+let atomicWriteCounter = 0;
+
+function canonicalFileOpKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function serializeFileOp<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+  const key = canonicalFileOpKey(filePath);
+  const previous = fileOperationQueues.get(key) ?? Promise.resolve();
+  const result = previous.then(task, task);
+  const cleanup = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  fileOperationQueues.set(key, cleanup);
+  void cleanup.then(() => {
+    if (fileOperationQueues.get(key) === cleanup) {
+      fileOperationQueues.delete(key);
+    }
+  });
+  return result;
+}
+
+function isRetryableWindowsRenameError(error: unknown): boolean {
+  if (process.platform !== 'win32' || !error || typeof error !== 'object') {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+async function renameWithWindowsRetry(tempPath: string, filePath: string): Promise<void> {
+  const maxAttempts = process.platform === 'win32' ? 4 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await rename(tempPath, filePath);
+      return;
+    } catch (error) {
+      if (attempt < maxAttempts && isRetryableWindowsRenameError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 15));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+export async function atomicWriteFile0600(filePath: string, content: string): Promise<void> {
+  await serializeFileOp(filePath, async () => {
+    const dir = path.dirname(filePath);
+    await mkdir(dir, { mode: 0o700, recursive: true });
+    atomicWriteCounter = (atomicWriteCounter + 1) % Number.MAX_SAFE_INTEGER;
+    const nonce = `${process.pid}-${Date.now()}-${atomicWriteCounter}-${randomUUID()}`;
+    const tempPath = `${filePath}.tmp-${nonce}`;
+    try {
+      await writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600 });
+      await renameWithWindowsRetry(tempPath, filePath);
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+async function readFileSerialized(filePath: string): Promise<string> {
+  return serializeFileOp(filePath, () => readFile(filePath, 'utf8'));
+}
+
+async function removeFileSerialized(filePath: string): Promise<void> {
+  await serializeFileOp(filePath, async () => {
+    await rm(filePath, { force: true });
+  });
 }
 
 const BLOCKED_METADATA_HOSTS = new Set([
@@ -51,12 +128,29 @@ export const CREDENTIAL_REQUEST_HEADERS = [
   'authorization',
   'cookie',
   'x-api-key',
+  'proxy-authorization',
 ] as const;
+
+export const CREDENTIAL_QUERY_KEYS = new Set([
+  'access_token',
+  'api_key',
+  'apikey',
+  'auth',
+  'authorization',
+  'i',
+  'key',
+  'password',
+  'secret',
+  'session',
+  'session_token',
+  'token',
+  'x-api-key',
+  'x_api_key',
+]);
 
 const FORWARDED_REQUEST_HEADERS = [
   'accept',
   'accept-language',
-  ...CREDENTIAL_REQUEST_HEADERS,
   'cache-control',
   'content-type',
   'if-modified-since',
@@ -83,6 +177,18 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   'x-frame-options',
 ]);
 
+export type MisskeyReconnectReason =
+  | 'legacy-plaintext-purged'
+  | 'encryption-unavailable'
+  | 'session-only-reconnect';
+
+export interface MisskeyReconnectHint {
+  readonly serverUrl: string;
+  readonly instanceName: string | null;
+  readonly username: string | null;
+  readonly reason: MisskeyReconnectReason;
+}
+
 export interface MisskeySecretCipher {
   readonly isAvailable: () => boolean;
   readonly encrypt: (plaintext: string) => string;
@@ -101,6 +207,8 @@ export interface MisskeyConnectionProfile {
   readonly userDisplayName: string | null;
   readonly avatarUrl: string | null;
   readonly connectedAt: string;
+  readonly connectionId: string;
+  readonly sessionOnly: boolean;
 }
 
 export interface MisskeyPublicConnectionProfile {
@@ -114,6 +222,8 @@ export interface MisskeyPublicConnectionProfile {
   readonly userDisplayName: string | null;
   readonly avatarUrl: string | null;
   readonly connectedAt: string;
+  readonly connectionId: string;
+  readonly sessionOnly: boolean;
 }
 
 export interface VerifiedMisskeyConnection {
@@ -131,6 +241,7 @@ export interface VerifiedMisskeyConnection {
 export interface MisskeyStagedDraft {
   readonly id: string;
   readonly serverOrigin: string;
+  readonly userId: string | null;
   readonly text: string;
   readonly cw: string | null;
   readonly visibility: MisskeyNoteVisibility;
@@ -143,7 +254,12 @@ export interface MisskeyStagedDraft {
 export interface MisskeyProxyHandlerOptions {
   readonly allowlist: MisskeyServerOriginAllowlist;
   readonly fetchImpl?: typeof fetch;
-  readonly getApiTokenForOrigin?: (origin: string) => string | null | undefined;
+  readonly getApiTokenForOrigin?: (
+    origin: string,
+    connectionId?: string,
+  ) => string | null | undefined;
+  readonly getActiveConnectionId?: () => string | null;
+  readonly getActiveServerBasePath?: (origin: string) => string | null;
   readonly rendererOrigin: string;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -152,6 +268,8 @@ export interface MisskeyProxyHandlerOptions {
 export interface ParsedMisskeyProxyTarget {
   readonly targetOrigin: string;
   readonly targetUrl: URL;
+  readonly canonicalPathSegments: readonly string[];
+  readonly canonicalPathname: string;
 }
 
 export class MisskeyProxyValidationError extends Error {
@@ -161,6 +279,17 @@ export class MisskeyProxyValidationError extends Error {
     super(message);
     this.name = 'MisskeyProxyValidationError';
     this.statusCode = statusCode;
+  }
+}
+
+export class MisskeyConnectionSupersededError extends Error {
+  readonly statusCode = 409;
+
+  constructor(
+    message = 'Misskey connection request was superseded by a newer connect or disconnect.',
+  ) {
+    super(message);
+    this.name = 'MisskeyConnectionSupersededError';
   }
 }
 
@@ -185,6 +314,82 @@ export function validateMisskeyApiToken(rawToken: string): string {
     );
   }
   return trimmed;
+}
+
+export function parseCanonicalPathSegments(rawPathname: string): readonly string[] {
+  if (typeof rawPathname !== 'string' || hasControlChars(rawPathname)) {
+    throw new MisskeyProxyValidationError('Proxy target path contains control characters.', 400);
+  }
+  if (rawPathname.includes('\\')) {
+    throw new MisskeyProxyValidationError('Proxy target path contains forbidden characters.', 400);
+  }
+
+  const trimmedStart = rawPathname.startsWith('/') ? rawPathname.slice(1) : rawPathname;
+  if (trimmedStart === '') {
+    return [];
+  }
+
+  const rawSegments = trimmedStart.split('/');
+  const canonical: string[] = [];
+
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const rawSegment = rawSegments[i] ?? '';
+    if (rawSegment === '') {
+      if (i === rawSegments.length - 1) {
+        continue;
+      }
+      throw new MisskeyProxyValidationError('Proxy target path contains empty segments.', 400);
+    }
+
+    if (/%2f|%5c/iu.test(rawSegment)) {
+      throw new MisskeyProxyValidationError(
+        'Proxy target path segment contains encoded path separators.',
+        400,
+      );
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      throw new MisskeyProxyValidationError(
+        'Proxy target path segment has invalid percent-encoding.',
+        400,
+      );
+    }
+
+    if (decoded.includes('\0') || hasControlChars(decoded)) {
+      throw new MisskeyProxyValidationError(
+        'Proxy target path segment contains control characters.',
+        400,
+      );
+    }
+
+    if (decoded.includes('/') || decoded.includes('\\')) {
+      throw new MisskeyProxyValidationError(
+        'Proxy target path segment contains forbidden path separators.',
+        400,
+      );
+    }
+
+    if (decoded === '.' || decoded === '..') {
+      throw new MisskeyProxyValidationError(
+        'Proxy target path must not contain dot traversal segments.',
+        400,
+      );
+    }
+
+    canonical.push(decoded);
+  }
+
+  return canonical;
+}
+
+function buildCanonicalPathname(segments: readonly string[]): string {
+  if (segments.length === 0) {
+    return '/';
+  }
+  return `/${segments.map((segment) => encodeURIComponent(segment)).join('/')}`;
 }
 
 export function validateMisskeyServerOrigin(rawUrl: string): string {
@@ -236,8 +441,18 @@ export function validateMisskeyServerOrigin(rawUrl: string): string {
 export function normalizeMisskeyServerUrl(rawUrl: string): string {
   const origin = validateMisskeyServerOrigin(rawUrl);
   const parsed = new URL(rawUrl.trim());
-  const cleanSubpath = parsed.pathname.replace(/\/+$/u, '').replace(/\/api$/iu, '');
-  const subpath = cleanSubpath === '/' ? '' : cleanSubpath;
+  if (parsed.search || parsed.hash) {
+    throw new MisskeyProxyValidationError(
+      'Misskey instance URL must not contain query parameters or hash fragments.',
+    );
+  }
+  const canonicalSegments = parseCanonicalPathSegments(parsed.pathname);
+  const trimmedSegments =
+    canonicalSegments.length >= 1 &&
+    canonicalSegments[canonicalSegments.length - 1]?.toLowerCase() === 'api'
+      ? canonicalSegments.slice(0, -1)
+      : canonicalSegments;
+  const subpath = trimmedSegments.length > 0 ? buildCanonicalPathname(trimmedSegments) : '';
   return `${origin}${subpath}`;
 }
 
@@ -255,12 +470,15 @@ export function toPublicConnectionProfile(
     userDisplayName: profile.userDisplayName,
     avatarUrl: profile.avatarUrl,
     connectedAt: profile.connectedAt,
+    connectionId: profile.connectionId,
+    sessionOnly: profile.sessionOnly,
   };
 }
 
 export class MisskeyServerOriginAllowlist {
   private readonly origins = new Set<string>();
   private readonly storageFilePath: null | string;
+  private opQueue: Promise<unknown> = Promise.resolve();
 
   constructor(storageFilePath: null | string = null, initialUrls: readonly string[] = []) {
     this.storageFilePath = storageFilePath;
@@ -273,13 +491,24 @@ export class MisskeyServerOriginAllowlist {
     }
   }
 
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async allowOrigin(rawUrl: string): Promise<string> {
-    const canonical = validateMisskeyServerOrigin(rawUrl);
-    if (!this.origins.has(canonical)) {
-      this.origins.add(canonical);
-      await this.persist();
-    }
-    return canonical;
+    return this.enqueue(async () => {
+      const canonical = validateMisskeyServerOrigin(rawUrl);
+      if (!this.origins.has(canonical)) {
+        this.origins.add(canonical);
+        await this.persist();
+      }
+      return canonical;
+    });
   }
 
   isAllowed(origin: string): boolean {
@@ -296,65 +525,70 @@ export class MisskeyServerOriginAllowlist {
   }
 
   async load(): Promise<void> {
-    if (!this.storageFilePath) {
-      return;
-    }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as { origins?: unknown };
-      if (!Array.isArray(parsed?.origins)) {
+    return this.enqueue(async () => {
+      if (!this.storageFilePath) {
         return;
       }
-      for (const item of parsed.origins) {
-        if (typeof item !== 'string') {
-          continue;
+      try {
+        const raw = await readFileSerialized(this.storageFilePath);
+        const parsed = JSON.parse(raw) as { origins?: unknown };
+        if (!Array.isArray(parsed?.origins)) {
+          this.origins.clear();
+          return;
         }
-        try {
-          this.origins.add(validateMisskeyServerOrigin(item));
-        } catch {
-          // Skip invalid or retired origins.
+        this.origins.clear();
+        for (const item of parsed.origins) {
+          if (typeof item !== 'string') {
+            continue;
+          }
+          try {
+            this.origins.add(validateMisskeyServerOrigin(item));
+          } catch {
+            // Skip invalid or retired origins.
+          }
         }
+      } catch {
+        this.origins.clear();
       }
-    } catch {
-      // Allowlist file does not exist yet on fresh install.
-    }
+    });
   }
 
   async syncOrigins(rawUrls: readonly string[]): Promise<readonly string[]> {
-    const next = new Set<string>();
-    for (const item of rawUrls) {
-      if (typeof item !== 'string' || !item.trim()) {
-        continue;
+    return this.enqueue(async () => {
+      const next = new Set<string>();
+      for (const item of rawUrls) {
+        if (typeof item !== 'string' || !item.trim()) {
+          continue;
+        }
+        try {
+          next.add(validateMisskeyServerOrigin(item));
+        } catch {
+          // Ignore invalid URL drafts.
+        }
       }
-      try {
-        next.add(validateMisskeyServerOrigin(item));
-      } catch {
-        // Ignore invalid URL drafts.
+      this.origins.clear();
+      for (const origin of next) {
+        this.origins.add(origin);
       }
-    }
-    this.origins.clear();
-    for (const origin of next) {
-      this.origins.add(origin);
-    }
-    await this.persist();
-    return this.list();
+      await this.persist();
+      return this.list();
+    });
   }
 
   async clear(): Promise<void> {
-    this.origins.clear();
-    await this.persist();
+    return this.enqueue(async () => {
+      this.origins.clear();
+      await this.persist();
+    });
   }
 
   private async persist(): Promise<void> {
     if (!this.storageFilePath) {
       return;
     }
-    const dir = path.dirname(this.storageFilePath);
-    await mkdir(dir, { mode: 0o700, recursive: true });
-    await writeFile(
+    await atomicWriteFile0600(
       this.storageFilePath,
       `${JSON.stringify({ origins: this.list() }, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 },
     );
   }
 }
@@ -362,6 +596,8 @@ export class MisskeyServerOriginAllowlist {
 interface StoredConnectionFilePayload {
   readonly serverUrl?: unknown;
   readonly apiToken?: unknown;
+  readonly token?: unknown;
+  readonly i?: unknown;
   readonly apiTokenEncrypted?: unknown;
   readonly instanceName?: unknown;
   readonly serverVersion?: unknown;
@@ -375,12 +611,23 @@ interface StoredConnectionFilePayload {
 
 export class MisskeyConnectionStore {
   private profile: MisskeyConnectionProfile | null = null;
+  private reconnectHint: MisskeyReconnectHint | null = null;
+  private opQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly storageFilePath: string | null,
     private readonly allowlist: MisskeyServerOriginAllowlist,
     private readonly cipher?: MisskeySecretCipher,
   ) {}
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   get(): MisskeyConnectionProfile | null {
     return this.profile;
@@ -390,8 +637,34 @@ export class MisskeyConnectionStore {
     return this.profile ? toPublicConnectionProfile(this.profile) : null;
   }
 
-  getApiTokenForOrigin(origin: string): string | null {
+  getReconnectHint(): MisskeyReconnectHint | null {
+    return this.reconnectHint;
+  }
+
+  getActiveConnectionId(): string | null {
+    return this.profile?.connectionId ?? null;
+  }
+
+  getBasePathnameForOrigin(origin: string): string | null {
     if (!this.profile) {
+      return null;
+    }
+    try {
+      const canonical = validateMisskeyServerOrigin(origin);
+      if (canonical !== this.profile.serverOrigin) {
+        return null;
+      }
+      return new URL(this.profile.serverUrl).pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  getApiTokenForOrigin(origin: string, connectionId?: string): string | null {
+    if (!this.profile || !this.profile.apiToken) {
+      return null;
+    }
+    if (connectionId !== undefined && connectionId !== this.profile.connectionId) {
       return null;
     }
     try {
@@ -402,153 +675,290 @@ export class MisskeyConnectionStore {
     }
   }
 
-  async load(): Promise<MisskeyConnectionProfile | null> {
+  private async writeDiskPayload(payload: Record<string, unknown>): Promise<void> {
     if (!this.storageFilePath) {
-      return this.profile;
+      return;
     }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as StoredConnectionFilePayload;
-      const serverUrl = normalizeMisskeyServerUrl(
-        typeof parsed?.serverUrl === 'string' ? parsed.serverUrl : '',
-      );
-      const serverOrigin = new URL(serverUrl).origin;
+    await atomicWriteFile0600(this.storageFilePath, `${JSON.stringify(payload, null, 2)}\n`);
+  }
 
-      let apiToken = '';
-      if (
-        typeof parsed?.apiTokenEncrypted === 'string' &&
-        parsed.apiTokenEncrypted.trim() &&
-        this.cipher?.isAvailable()
-      ) {
-        apiToken = validateMisskeyApiToken(this.cipher.decrypt(parsed.apiTokenEncrypted));
-      } else if (typeof parsed?.apiToken === 'string' && parsed.apiToken.trim()) {
-        apiToken = validateMisskeyApiToken(parsed.apiToken);
-      } else {
+  async load(): Promise<MisskeyConnectionProfile | null> {
+    return this.enqueue(async () => {
+      if (!this.storageFilePath) {
+        await this.allowlist.syncOrigins(this.profile ? [this.profile.serverOrigin] : []);
+        return this.profile;
+      }
+
+      let raw: string;
+      try {
+        raw = await readFileSerialized(this.storageFilePath);
+      } catch {
         this.profile = null;
+        this.reconnectHint = null;
+        await this.allowlist.syncOrigins([]);
         return null;
       }
 
-      this.profile = {
+      try {
+        const parsed = JSON.parse(raw) as StoredConnectionFilePayload;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new MisskeyProxyValidationError('Stored Misskey connection profile must be an object.');
+        }
+
+        const serverUrl = normalizeMisskeyServerUrl(
+          typeof parsed.serverUrl === 'string' ? parsed.serverUrl : '',
+        );
+        const serverOrigin = new URL(serverUrl).origin;
+        const instanceName =
+          typeof parsed.instanceName === 'string' && parsed.instanceName.trim()
+            ? parsed.instanceName.trim()
+            : null;
+        const serverVersion =
+          typeof parsed.serverVersion === 'string' && parsed.serverVersion.trim()
+            ? parsed.serverVersion.trim()
+            : null;
+        const maxNoteTextLength = normalizeMaxNoteTextLength(parsed.maxNoteTextLength);
+        const userId =
+          typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId.trim() : null;
+        const username =
+          typeof parsed.username === 'string' && parsed.username.trim()
+            ? parsed.username.trim()
+            : null;
+        const userDisplayName =
+          typeof parsed.userDisplayName === 'string' && parsed.userDisplayName.trim()
+            ? parsed.userDisplayName.trim()
+            : null;
+        const avatarUrl =
+          typeof parsed.avatarUrl === 'string' && parsed.avatarUrl.trim()
+            ? parsed.avatarUrl.trim()
+            : null;
+        const connectedAt =
+          typeof parsed.connectedAt === 'string' && parsed.connectedAt.trim()
+            ? parsed.connectedAt.trim()
+            : new Date().toISOString();
+
+        const hasPlaintextField = 'apiToken' in parsed || 'token' in parsed || 'i' in parsed;
+        const hasLegacyPlaintext =
+          (typeof parsed.apiToken === 'string' && parsed.apiToken.trim().length > 0) ||
+          (typeof parsed.token === 'string' && parsed.token.trim().length > 0) ||
+          (typeof parsed.i === 'string' && parsed.i.trim().length > 0);
+        const hasEncryptedField =
+          typeof parsed.apiTokenEncrypted === 'string' &&
+          parsed.apiTokenEncrypted.trim().length > 0;
+
+        let decryptedToken: string | null = null;
+        if (hasEncryptedField && this.cipher?.isAvailable()) {
+          try {
+            decryptedToken = validateMisskeyApiToken(
+              this.cipher.decrypt((parsed.apiTokenEncrypted as string).trim()),
+            );
+          } catch {
+            decryptedToken = null;
+          }
+        }
+
+        if (decryptedToken) {
+          if (hasPlaintextField || hasLegacyPlaintext) {
+            await this.writeDiskPayload({
+              serverUrl,
+              apiTokenEncrypted: (parsed.apiTokenEncrypted as string).trim(),
+              instanceName,
+              serverVersion,
+              maxNoteTextLength,
+              userId,
+              username,
+              userDisplayName,
+              avatarUrl,
+              connectedAt,
+            });
+          }
+
+          this.profile = {
+            serverUrl,
+            serverOrigin,
+            apiToken: decryptedToken,
+            instanceName,
+            serverVersion,
+            maxNoteTextLength,
+            userId,
+            username,
+            userDisplayName,
+            avatarUrl,
+            connectedAt,
+            connectionId: randomUUID(),
+            sessionOnly: false,
+          };
+          this.reconnectHint = null;
+          await this.allowlist.syncOrigins([serverOrigin]);
+          return this.profile;
+        }
+
+        // Fail closed: NEVER accept plaintext tokens from disk. Purge legacy plaintext immediately.
+        this.profile = null;
+        if (hasPlaintextField || hasLegacyPlaintext) {
+          await this.writeDiskPayload({
+            serverUrl,
+            ...(hasEncryptedField
+              ? { apiTokenEncrypted: (parsed.apiTokenEncrypted as string).trim() }
+              : {}),
+            instanceName,
+            serverVersion,
+            maxNoteTextLength,
+            userId,
+            username,
+            userDisplayName,
+            avatarUrl,
+            connectedAt,
+          });
+          this.reconnectHint = {
+            serverUrl,
+            instanceName,
+            username,
+            reason: 'legacy-plaintext-purged',
+          };
+        } else if (hasEncryptedField) {
+          this.reconnectHint = {
+            serverUrl,
+            instanceName,
+            username,
+            reason: 'encryption-unavailable',
+          };
+        } else {
+          this.reconnectHint = {
+            serverUrl,
+            instanceName,
+            username,
+            reason: 'session-only-reconnect',
+          };
+        }
+
+        await this.allowlist.syncOrigins([]);
+        return null;
+      } catch {
+        if (
+          raw.includes('apiToken') ||
+          raw.includes('"token"') ||
+          raw.includes('"i"')
+        ) {
+          await removeFileSerialized(this.storageFilePath).catch(() => undefined);
+        }
+        this.profile = null;
+        this.reconnectHint = null;
+        await this.allowlist.syncOrigins([]);
+        return null;
+      }
+    });
+  }
+
+  async save(
+    input: {
+      readonly serverUrl: string;
+      readonly apiToken: string;
+      readonly instanceName?: string | null;
+      readonly serverVersion?: string | null;
+      readonly maxNoteTextLength?: number;
+      readonly userId?: string | null;
+      readonly username?: string | null;
+      readonly userDisplayName?: string | null;
+      readonly avatarUrl?: string | null;
+      readonly connectedAt?: string;
+    },
+    options?: {
+      readonly shouldCommit?: () => boolean;
+    },
+  ): Promise<MisskeyConnectionProfile> {
+    return this.enqueue(async () => {
+      if (options?.shouldCommit && !options.shouldCommit()) {
+        throw new MisskeyConnectionSupersededError();
+      }
+
+      const serverUrl = normalizeMisskeyServerUrl(input.serverUrl);
+      const serverOrigin = new URL(serverUrl).origin;
+      const apiToken = validateMisskeyApiToken(input.apiToken);
+
+      let encryptedToken: string | null = null;
+      if (this.cipher?.isAvailable()) {
+        try {
+          const candidate = this.cipher.encrypt(apiToken);
+          if (typeof candidate === 'string' && candidate.trim()) {
+            encryptedToken = candidate.trim();
+          }
+        } catch {
+          encryptedToken = null;
+        }
+      }
+      const sessionOnly = encryptedToken === null;
+
+      const next: MisskeyConnectionProfile = {
         serverUrl,
         serverOrigin,
         apiToken,
         instanceName:
-          typeof parsed.instanceName === 'string' && parsed.instanceName.trim()
-            ? parsed.instanceName.trim()
+          typeof input.instanceName === 'string' && input.instanceName.trim()
+            ? input.instanceName.trim()
             : null,
         serverVersion:
-          typeof parsed.serverVersion === 'string' && parsed.serverVersion.trim()
-            ? parsed.serverVersion.trim()
+          typeof input.serverVersion === 'string' && input.serverVersion.trim()
+            ? input.serverVersion.trim()
             : null,
-        maxNoteTextLength: normalizeMaxNoteTextLength(parsed.maxNoteTextLength),
+        maxNoteTextLength: normalizeMaxNoteTextLength(input.maxNoteTextLength),
         userId:
-          typeof parsed.userId === 'string' && parsed.userId.trim()
-            ? parsed.userId.trim()
-            : null,
+          typeof input.userId === 'string' && input.userId.trim() ? input.userId.trim() : null,
         username:
-          typeof parsed.username === 'string' && parsed.username.trim()
-            ? parsed.username.trim()
+          typeof input.username === 'string' && input.username.trim()
+            ? input.username.trim()
             : null,
         userDisplayName:
-          typeof parsed.userDisplayName === 'string' && parsed.userDisplayName.trim()
-            ? parsed.userDisplayName.trim()
+          typeof input.userDisplayName === 'string' && input.userDisplayName.trim()
+            ? input.userDisplayName.trim()
             : null,
         avatarUrl:
-          typeof parsed.avatarUrl === 'string' && parsed.avatarUrl.trim()
-            ? parsed.avatarUrl.trim()
+          typeof input.avatarUrl === 'string' && input.avatarUrl.trim()
+            ? input.avatarUrl.trim()
             : null,
-        connectedAt:
-          typeof parsed.connectedAt === 'string' && parsed.connectedAt.trim()
-            ? parsed.connectedAt.trim()
-            : new Date().toISOString(),
+        connectedAt: input.connectedAt ?? new Date().toISOString(),
+        connectionId: randomUUID(),
+        sessionOnly,
       };
+
+      if (this.storageFilePath) {
+        // NEVER write plaintext apiToken to disk. When safeStorage encryption is
+        // unavailable, persist only non-sensitive metadata (overwriting any legacy
+        // plaintext token) and retain the API token strictly in session-only memory.
+        await this.writeDiskPayload({
+          serverUrl: next.serverUrl,
+          ...(encryptedToken ? { apiTokenEncrypted: encryptedToken } : {}),
+          instanceName: next.instanceName,
+          serverVersion: next.serverVersion,
+          maxNoteTextLength: next.maxNoteTextLength,
+          userId: next.userId,
+          username: next.username,
+          userDisplayName: next.userDisplayName,
+          avatarUrl: next.avatarUrl,
+          connectedAt: next.connectedAt,
+        });
+      }
+
+      if (options?.shouldCommit && !options.shouldCommit()) {
+        throw new MisskeyConnectionSupersededError();
+      }
+
+      this.profile = next;
+      this.reconnectHint = null;
       await this.allowlist.syncOrigins([serverOrigin]);
-      return this.profile;
-    } catch {
-      this.profile = null;
-      return null;
-    }
-  }
-
-  async save(input: {
-    readonly serverUrl: string;
-    readonly apiToken: string;
-    readonly instanceName?: string | null;
-    readonly serverVersion?: string | null;
-    readonly maxNoteTextLength?: number;
-    readonly userId?: string | null;
-    readonly username?: string | null;
-    readonly userDisplayName?: string | null;
-    readonly avatarUrl?: string | null;
-    readonly connectedAt?: string;
-  }): Promise<MisskeyConnectionProfile> {
-    const serverUrl = normalizeMisskeyServerUrl(input.serverUrl);
-    const serverOrigin = new URL(serverUrl).origin;
-    const apiToken = validateMisskeyApiToken(input.apiToken);
-
-    const next: MisskeyConnectionProfile = {
-      serverUrl,
-      serverOrigin,
-      apiToken,
-      instanceName:
-        typeof input.instanceName === 'string' && input.instanceName.trim()
-          ? input.instanceName.trim()
-          : null,
-      serverVersion:
-        typeof input.serverVersion === 'string' && input.serverVersion.trim()
-          ? input.serverVersion.trim()
-          : null,
-      maxNoteTextLength: normalizeMaxNoteTextLength(input.maxNoteTextLength),
-      userId:
-        typeof input.userId === 'string' && input.userId.trim() ? input.userId.trim() : null,
-      username:
-        typeof input.username === 'string' && input.username.trim() ? input.username.trim() : null,
-      userDisplayName:
-        typeof input.userDisplayName === 'string' && input.userDisplayName.trim()
-          ? input.userDisplayName.trim()
-          : null,
-      avatarUrl:
-        typeof input.avatarUrl === 'string' && input.avatarUrl.trim()
-          ? input.avatarUrl.trim()
-          : null,
-      connectedAt: input.connectedAt ?? new Date().toISOString(),
-    };
-
-    this.profile = next;
-    await this.allowlist.syncOrigins([serverOrigin]);
-
-    if (this.storageFilePath) {
-      const dir = path.dirname(this.storageFilePath);
-      await mkdir(dir, { mode: 0o700, recursive: true });
-      const encrypted = this.cipher?.isAvailable() ? this.cipher.encrypt(apiToken) : null;
-      const diskPayload = {
-        serverUrl: next.serverUrl,
-        ...(encrypted ? { apiTokenEncrypted: encrypted } : { apiToken: next.apiToken }),
-        instanceName: next.instanceName,
-        serverVersion: next.serverVersion,
-        maxNoteTextLength: next.maxNoteTextLength,
-        userId: next.userId,
-        username: next.username,
-        userDisplayName: next.userDisplayName,
-        avatarUrl: next.avatarUrl,
-        connectedAt: next.connectedAt,
-      };
-      await writeFile(
-        this.storageFilePath,
-        `${JSON.stringify(diskPayload, null, 2)}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      );
-    }
-
-    return next;
+      return next;
+    });
   }
 
   async clear(): Promise<void> {
-    this.profile = null;
-    await this.allowlist.clear();
-    if (this.storageFilePath) {
-      await rm(this.storageFilePath, { force: true });
-    }
+    return this.enqueue(async () => {
+      this.profile = null;
+      this.reconnectHint = null;
+      await this.allowlist.clear();
+      if (this.storageFilePath) {
+        await removeFileSerialized(this.storageFilePath);
+      }
+    });
   }
 }
 
@@ -556,43 +966,61 @@ const MAX_STAGED_DRAFTS = 100;
 
 export class MisskeyDraftStore {
   private drafts: MisskeyStagedDraft[] = [];
+  private opQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly storageFilePath: string | null) {}
 
-  list(serverOrigin?: string): readonly MisskeyStagedDraft[] {
-    if (!serverOrigin) {
-      return [...this.drafts];
-    }
-    return this.drafts.filter((draft) => draft.serverOrigin === serverOrigin);
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  list(serverOrigin?: string, userId?: string | null): readonly MisskeyStagedDraft[] {
+    return this.drafts.filter((draft) => {
+      if (serverOrigin !== undefined && draft.serverOrigin !== serverOrigin) {
+        return false;
+      }
+      if (userId !== undefined && draft.userId !== userId) {
+        return false;
+      }
+      return true;
+    });
   }
 
   async load(): Promise<readonly MisskeyStagedDraft[]> {
-    if (!this.storageFilePath) {
-      return this.list();
-    }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as { drafts?: unknown };
-      if (!Array.isArray(parsed?.drafts)) {
-        this.drafts = [];
+    return this.enqueue(async () => {
+      if (!this.storageFilePath) {
         return this.list();
       }
-      const next: MisskeyStagedDraft[] = [];
-      for (const item of parsed.drafts) {
-        const sanitized = sanitizeStoredDraft(item);
-        if (sanitized) {
-          next.push(sanitized);
+      try {
+        const raw = await readFileSerialized(this.storageFilePath);
+        const parsed = JSON.parse(raw) as { drafts?: unknown };
+        if (!Array.isArray(parsed?.drafts)) {
+          this.drafts = [];
+          return this.list();
         }
+        const next: MisskeyStagedDraft[] = [];
+        for (const item of parsed.drafts) {
+          const sanitized = sanitizeStoredDraft(item);
+          if (sanitized) {
+            next.push(sanitized);
+          }
+        }
+        this.drafts = next.slice(0, MAX_STAGED_DRAFTS);
+      } catch {
+        this.drafts = [];
       }
-      this.drafts = next.slice(0, MAX_STAGED_DRAFTS);
-    } catch {
-      this.drafts = [];
-    }
-    return this.list();
+      return this.list();
+    });
   }
 
   async add(input: {
     readonly serverOrigin: string;
+    readonly userId?: string | null;
     readonly text: string;
     readonly cw?: string | null;
     readonly visibility?: MisskeyNoteVisibility;
@@ -600,61 +1028,88 @@ export class MisskeyDraftStore {
     readonly replyId?: string | null;
     readonly source: 'user' | 'integration';
   }): Promise<MisskeyStagedDraft> {
-    const serverOrigin = validateMisskeyServerOrigin(input.serverOrigin);
-    const text = input.text.trim();
-    if (!text) {
-      throw new MisskeyProxyValidationError('Draft text cannot be empty.');
-    }
-    const cw = typeof input.cw === 'string' && input.cw.trim() ? input.cw.trim().slice(0, 512) : null;
-    const visibility: MisskeyNoteVisibility =
-      input.visibility && VALID_VISIBILITIES.has(input.visibility) ? input.visibility : 'public';
-    const replyId =
-      typeof input.replyId === 'string' && input.replyId.trim() ? input.replyId.trim().slice(0, 128) : null;
+    return this.enqueue(async () => {
+      const serverOrigin = validateMisskeyServerOrigin(input.serverOrigin);
+      const text = input.text.trim();
+      if (!text) {
+        throw new MisskeyProxyValidationError('Draft text cannot be empty.');
+      }
+      const userId =
+        typeof input.userId === 'string' && input.userId.trim()
+          ? input.userId.trim().slice(0, 128)
+          : null;
+      const cw =
+        typeof input.cw === 'string' && input.cw.trim() ? input.cw.trim().slice(0, 512) : null;
+      const visibility: MisskeyNoteVisibility =
+        input.visibility && VALID_VISIBILITIES.has(input.visibility) ? input.visibility : 'public';
+      const replyId =
+        typeof input.replyId === 'string' && input.replyId.trim()
+          ? input.replyId.trim().slice(0, 128)
+          : null;
 
-    const draft: MisskeyStagedDraft = {
-      id: `draft_${randomUUID()}`,
-      serverOrigin,
-      text,
-      cw,
-      visibility,
-      localOnly: Boolean(input.localOnly),
-      replyId,
-      createdAt: new Date().toISOString(),
-      source: input.source,
-    };
+      const draft: MisskeyStagedDraft = {
+        id: `draft_${randomUUID()}`,
+        serverOrigin,
+        userId,
+        text,
+        cw,
+        visibility,
+        localOnly: Boolean(input.localOnly),
+        replyId,
+        createdAt: new Date().toISOString(),
+        source: input.source,
+      };
 
-    this.drafts = [draft, ...this.drafts].slice(0, MAX_STAGED_DRAFTS);
-    await this.persist();
-    return draft;
+      this.drafts = [draft, ...this.drafts].slice(0, MAX_STAGED_DRAFTS);
+      await this.persist();
+      return draft;
+    });
   }
 
-  async remove(draftId: string): Promise<boolean> {
-    const before = this.drafts.length;
-    this.drafts = this.drafts.filter((item) => item.id !== draftId);
-    if (this.drafts.length === before) {
-      return false;
-    }
-    await this.persist();
-    return true;
+  async remove(
+    draftId: string,
+    scope?: { readonly serverOrigin: string; readonly userId?: string | null },
+  ): Promise<boolean> {
+    return this.enqueue(async () => {
+      const before = this.drafts.length;
+      this.drafts = this.drafts.filter((item) => {
+        if (item.id !== draftId) {
+          return true;
+        }
+        if (scope) {
+          if (item.serverOrigin !== scope.serverOrigin) {
+            return true;
+          }
+          if (scope.userId !== undefined && item.userId !== scope.userId) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (this.drafts.length === before) {
+        return false;
+      }
+      await this.persist();
+      return true;
+    });
   }
 
   async clear(): Promise<void> {
-    this.drafts = [];
-    if (this.storageFilePath) {
-      await rm(this.storageFilePath, { force: true });
-    }
+    return this.enqueue(async () => {
+      this.drafts = [];
+      if (this.storageFilePath) {
+        await removeFileSerialized(this.storageFilePath);
+      }
+    });
   }
 
   private async persist(): Promise<void> {
     if (!this.storageFilePath) {
       return;
     }
-    const dir = path.dirname(this.storageFilePath);
-    await mkdir(dir, { mode: 0o700, recursive: true });
-    await writeFile(
+    await atomicWriteFile0600(
       this.storageFilePath,
       `${JSON.stringify({ drafts: this.drafts }, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 },
     );
   }
 }
@@ -687,6 +1142,8 @@ function sanitizeStoredDraft(raw: unknown): MisskeyStagedDraft | null {
   return {
     id: obj.id.trim(),
     serverOrigin,
+    userId:
+      typeof obj.userId === 'string' && obj.userId.trim() ? obj.userId.trim().slice(0, 128) : null,
     text: obj.text,
     cw: typeof obj.cw === 'string' && obj.cw.trim() ? obj.cw.trim().slice(0, 512) : null,
     visibility,
@@ -780,17 +1237,65 @@ export function parseMisskeyProxyRequestUrl(requestUrl: URL): ParsedMisskeyProxy
 
   const targetOrigin = validateMisskeyServerOrigin(candidateBase.origin);
   const restSegments = segments.slice(2);
-  const restPath = restSegments.length > 0 ? `/${restSegments.join('/')}` : '/';
+  const rawRestPath = restSegments.length > 0 ? `/${restSegments.join('/')}` : '/';
+  const canonicalPathSegments = parseCanonicalPathSegments(rawRestPath);
+  const canonicalPathname = buildCanonicalPathname(canonicalPathSegments);
 
   const targetUrl = new URL(targetOrigin);
-  targetUrl.pathname = restPath;
+  targetUrl.pathname = canonicalPathname;
   targetUrl.search = requestUrl.search;
 
   if (targetUrl.origin !== targetOrigin) {
     throw new MisskeyProxyValidationError('Resolved target URL escaped target origin.');
   }
 
-  return { targetOrigin, targetUrl };
+  return { targetOrigin, targetUrl, canonicalPathSegments, canonicalPathname };
+}
+
+function stripCrossOriginQueryCredentials(sourceUrl: URL, targetUrl: URL): void {
+  const sourceCredentialValues = new Set<string>();
+  for (const [key, value] of sourceUrl.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (CREDENTIAL_QUERY_KEYS.has(lower) && value.length > 0) {
+      sourceCredentialValues.add(value);
+    }
+  }
+
+  const keysToDelete: string[] = [];
+  for (const [key, value] of targetUrl.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (
+      CREDENTIAL_QUERY_KEYS.has(lower) ||
+      (value.length > 0 && sourceCredentialValues.has(value))
+    ) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    targetUrl.searchParams.delete(key);
+  }
+}
+
+function stripRendererInjectedMisskeyToken(
+  contentType: string | null,
+  body: ArrayBuffer | undefined,
+): ArrayBuffer | undefined {
+  if (!body || !contentType || !contentType.toLowerCase().includes('application/json')) {
+    return body;
+  }
+  try {
+    const text = new TextDecoder().decode(body);
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'i' in parsed) {
+      const sanitized = { ...(parsed as Record<string, unknown>) };
+      delete sanitized.i;
+      const encoded = new TextEncoder().encode(JSON.stringify(sanitized));
+      return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+    }
+  } catch {
+    // Non-JSON or malformed payload passes through as raw bytes without altering framing.
+  }
+  return body;
 }
 
 export async function handleMisskeyProxyRequest(
@@ -835,6 +1340,60 @@ export async function handleMisskeyProxyRequest(
     );
   }
 
+  let activeConnectionId: string | undefined;
+  const expectedConnectionId = request.headers.get(MISSKEY_CONNECTION_ID_HEADER);
+  if (options.getActiveConnectionId) {
+    const currentId = options.getActiveConnectionId();
+    if (!currentId) {
+      return Response.json(
+        { error: 'No active Misskey instance connection. Connect to an instance first.' },
+        { status: 401 },
+      );
+    }
+    if (expectedConnectionId !== null) {
+      if (expectedConnectionId !== currentId) {
+        return Response.json(
+          {
+            error:
+              'Misskey instance connection changed or was disconnected. Refresh before retrying.',
+          },
+          { status: 409 },
+        );
+      }
+    } else if (method !== 'GET' && method !== 'HEAD') {
+      return Response.json(
+        {
+          error:
+            'Missing Misskey session connection binding header. Refresh before retrying.',
+        },
+        { status: 409 },
+      );
+    }
+    activeConnectionId = currentId;
+  }
+
+  let configuredBaseSegments: readonly string[] | null = null;
+  if (options.getActiveServerBasePath) {
+    const configuredBasePathname = options.getActiveServerBasePath(parsedTarget.targetOrigin);
+    if (configuredBasePathname === null) {
+      return Response.json(
+        { error: 'Target Misskey server origin does not match the active instance configuration.' },
+        { status: 403 },
+      );
+    }
+    configuredBaseSegments = parseCanonicalPathSegments(configuredBasePathname);
+    const matchesBasePath =
+      parsedTarget.canonicalPathSegments.length >= configuredBaseSegments.length &&
+      configuredBaseSegments.every((seg, idx) => parsedTarget.canonicalPathSegments[idx] === seg);
+    if (!matchesBasePath) {
+      return Response.json(
+        { error: 'Target request path is outside the configured Misskey instance base path.' },
+        { status: 403 },
+      );
+    }
+  }
+
+  // Forward ONLY non-credential headers from the renderer; auth is strictly main-process owned.
   const forwardedHeaders = new Headers();
   for (const headerName of FORWARDED_REQUEST_HEADERS) {
     const value = request.headers.get(headerName);
@@ -843,10 +1402,22 @@ export async function handleMisskeyProxyRequest(
     }
   }
 
-  // Inject configured Misskey Bearer token strictly in main process for the configured origin.
-  const storedToken = options.getApiTokenForOrigin?.(parsedTarget.targetOrigin);
-  if (storedToken && !hasControlChars(storedToken)) {
-    forwardedHeaders.set('authorization', `Bearer ${storedToken}`);
+  // Inject configured Misskey Bearer token strictly in main process bound to origin + connectionId.
+  if (options.getApiTokenForOrigin) {
+    const storedToken = options.getApiTokenForOrigin(
+      parsedTarget.targetOrigin,
+      activeConnectionId,
+    );
+    if (!storedToken || hasControlChars(storedToken)) {
+      return Response.json(
+        {
+          error:
+            'No active Misskey instance credentials are available for this origin. Connect to your Misskey instance first.',
+        },
+        { status: 401 },
+      );
+    }
+    forwardedHeaders.set('authorization', `Bearer ${storedToken.trim()}`);
   }
 
   // Request unencoded upstream bytes so Content-Length and Content-Range remain exact.
@@ -862,7 +1433,11 @@ export async function handleMisskeyProxyRequest(
   const combinedSignal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 
   const hasBody = method !== 'GET' && method !== 'HEAD';
-  const bufferedBody = hasBody && request.body ? await request.arrayBuffer() : undefined;
+  const rawBufferedBody = hasBody && request.body ? await request.arrayBuffer() : undefined;
+  const bufferedBody = stripRendererInjectedMisskeyToken(
+    forwardedHeaders.get('content-type'),
+    rawBufferedBody,
+  );
 
   let currentUrl = parsedTarget.targetUrl;
   let currentMethod = method;
@@ -871,6 +1446,25 @@ export async function handleMisskeyProxyRequest(
 
   try {
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      if (options.getActiveConnectionId) {
+        const liveConnectionId = options.getActiveConnectionId();
+        if (!liveConnectionId) {
+          return Response.json(
+            { error: 'No active Misskey instance connection. Connect to an instance first.' },
+            { status: 401 },
+          );
+        }
+        if (liveConnectionId !== activeConnectionId) {
+          return Response.json(
+            {
+              error:
+                'Misskey instance connection changed or was disconnected. Refresh before retrying.',
+            },
+            { status: 409 },
+          );
+        }
+      }
+
       upstream = await fetchImpl(currentUrl, {
         headers: forwardedHeaders,
         method: currentMethod,
@@ -886,6 +1480,8 @@ export async function handleMisskeyProxyRequest(
       }
 
       const locationHeader = upstream.headers.get('location');
+      void upstream.body?.cancel().catch(() => undefined);
+
       if (!locationHeader || hop === MAX_REDIRECT_HOPS) {
         return Response.json(
           { error: 'Upstream Misskey server returned an invalid or excessive redirect.' },
@@ -894,9 +1490,18 @@ export async function handleMisskeyProxyRequest(
       }
 
       let nextUrl: URL;
+      let canonicalNextSegments: readonly string[];
       try {
         nextUrl = new URL(locationHeader, currentUrl);
-        validateMisskeyServerOrigin(nextUrl.origin);
+        if (nextUrl.username || nextUrl.password) {
+          throw new MisskeyProxyValidationError(
+            'Upstream redirect target must not embed credentials.',
+            403,
+          );
+        }
+        validateMisskeyServerOrigin(nextUrl.href);
+        canonicalNextSegments = parseCanonicalPathSegments(nextUrl.pathname);
+        nextUrl.pathname = buildCanonicalPathname(canonicalNextSegments);
       } catch (error) {
         const status = error instanceof MisskeyProxyValidationError ? error.statusCode : 403;
         return Response.json(
@@ -913,6 +1518,23 @@ export async function handleMisskeyProxyRequest(
       }
 
       if (
+        configuredBaseSegments &&
+        nextUrl.origin === parsedTarget.targetOrigin &&
+        !(
+          canonicalNextSegments.length >= configuredBaseSegments.length &&
+          configuredBaseSegments.every((seg, idx) => canonicalNextSegments[idx] === seg)
+        )
+      ) {
+        return Response.json(
+          {
+            error:
+              'Upstream redirect target path is outside the configured Misskey instance base path.',
+          },
+          { status: 403 },
+        );
+      }
+
+      if (
         upstream.status === 303 ||
         ((upstream.status === 301 || upstream.status === 302) && currentMethod === 'POST')
       ) {
@@ -922,15 +1544,22 @@ export async function handleMisskeyProxyRequest(
       }
 
       if (nextUrl.origin !== currentUrl.origin) {
-        if (currentBody !== undefined || (currentMethod !== 'GET' && currentMethod !== 'HEAD')) {
+        const hasBodyOrUnsafeMethod =
+          currentBody !== undefined || (currentMethod !== 'GET' && currentMethod !== 'HEAD');
+        if (upstream.status === 307 || upstream.status === 308 || hasBodyOrUnsafeMethod) {
           return Response.json(
-            { error: 'Upstream cross-origin redirect with request body is forbidden.' },
+            {
+              error: hasBodyOrUnsafeMethod
+                ? 'Upstream cross-origin redirect with request body is forbidden.'
+                : `Upstream cross-origin ${upstream.status} redirect is forbidden.`,
+            },
             { status: 403 },
           );
         }
         for (const headerName of CREDENTIAL_REQUEST_HEADERS) {
           forwardedHeaders.delete(headerName);
         }
+        stripCrossOriginQueryCredentials(currentUrl, nextUrl);
       }
 
       currentUrl = nextUrl;
@@ -985,10 +1614,12 @@ export async function verifyMisskeyServerConnection(options: {
   readonly serverUrl: string;
   readonly apiToken: string;
   readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }): Promise<VerifiedMisskeyConnection> {
   const serverUrl = normalizeMisskeyServerUrl(options.serverUrl);
   const serverOrigin = new URL(serverUrl).origin;
+  const serverBasePathname = new URL(serverUrl).pathname;
   const apiToken = validateMisskeyApiToken(options.apiToken);
 
   const allowlist = new MisskeyServerOriginAllowlist(null, [serverOrigin]);
@@ -997,7 +1628,9 @@ export async function verifyMisskeyServerConnection(options: {
     allowlist,
     fetchImpl: options.fetchImpl,
     getApiTokenForOrigin: (origin) => (origin === serverOrigin ? apiToken : null),
+    getActiveServerBasePath: (origin) => (origin === serverOrigin ? serverBasePathname : null),
     rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
+    ...(options.signal ? { signal: options.signal } : {}),
     timeoutMs: options.timeoutMs ?? 15_000,
   };
 

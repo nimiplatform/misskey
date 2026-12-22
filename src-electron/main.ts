@@ -16,6 +16,10 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MisskeyFediverseCompanion } from './misskey-fediverse-companion.js';
 import {
+  createMisskeyConnectionMutationCoordinator,
+  createMisskeySessionLifecycleHandlers,
+} from './session-lifecycle.js';
+import {
   encodeMisskeyProxyBaseUrl,
   handleMisskeyProxyRequest,
   isMisskeyProxyPathname,
@@ -80,10 +84,11 @@ const allowedRendererUrls = [rendererUrl];
 
 let resettingRenderer = false;
 let quitting = false;
+let connectionMutationEpoch = 0;
 let allowlist: MisskeyServerOriginAllowlist | undefined;
 let connectionStore: MisskeyConnectionStore | undefined;
 let draftStore: MisskeyDraftStore | undefined;
-let companion: MisskeyFediverseCompanion | undefined;
+let sessionLifecycle: ReturnType<typeof createMisskeySessionLifecycleHandlers> | undefined;
 
 app.setName('Misskey');
 if (process.platform === 'win32') {
@@ -138,9 +143,32 @@ void app.whenReady().then(async () => {
     allowlist,
     electronSafeStorageCipher,
   );
-  await connectionStore.load();
+  const loadedConnection = await connectionStore.load();
+  await allowlist.syncOrigins(loadedConnection ? [loadedConnection.serverOrigin] : []);
   draftStore = new MisskeyDraftStore(path.join(companionDir, DRAFTS_FILENAME));
   await draftStore.load();
+
+  sessionLifecycle = createMisskeySessionLifecycleHandlers({
+    createCompanion: (services) => {
+      if (!connectionStore || !allowlist || !draftStore) {
+        return null;
+      }
+      return new MisskeyFediverseCompanion(
+        services.integration,
+        connectionStore,
+        allowlist,
+        draftStore,
+      );
+    },
+    resetRenderer: () => {
+      resetAccountScopedRenderer();
+    },
+    onCompanionError: (error) => {
+      process.stderr.write(
+        `[misskey-fediverse-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
+      );
+    },
+  });
 
   registerNimiElectronAppBridge({
     allowedRendererUrls,
@@ -153,31 +181,30 @@ void app.whenReady().then(async () => {
     chromeHost,
     ipcMain,
     onSessionReady: (services) => {
-      companion?.stop();
-      if (!connectionStore || !allowlist || !draftStore) {
-        return;
-      }
-      const nextCompanion = new MisskeyFediverseCompanion(
-        services.integration,
-        connectionStore,
-        allowlist,
-        draftStore,
-      );
-      companion = nextCompanion;
-      void nextCompanion.serve().catch((error: unknown) => {
-        process.stderr.write(
-          `[misskey-fediverse-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
-        );
-      });
+      sessionLifecycle?.onSessionReady(services);
     },
     onSessionInvalidated: () => {
-      companion?.stop();
-      companion = undefined;
-      resetAccountScopedRenderer();
+      sessionLifecycle?.onSessionInvalidated();
     },
   });
 
   const renderer = new URL(rendererUrl);
+  const connectionMutations = createMisskeyConnectionMutationCoordinator({
+    getConnectionStore: () => connectionStore,
+    verifyConnection: verifyMisskeyServerConnection,
+    getEpoch: () => connectionMutationEpoch,
+    bumpEpoch: () => {
+      connectionMutationEpoch += 1;
+      return connectionMutationEpoch;
+    },
+    toResult: (saved) => {
+      const pub = toPublicConnectionProfile(saved);
+      return {
+        ...pub,
+        proxyBaseUrl: encodeMisskeyProxyBaseUrl(pub.serverUrl, renderer.origin),
+      };
+    },
+  });
 
   ipcMain.handle('misskey:get-connection', async (event) => {
     assertAllowedIpcSender(event);
@@ -194,6 +221,11 @@ void app.whenReady().then(async () => {
     };
   });
 
+  ipcMain.handle('misskey:get-reconnect-hint', async (event) => {
+    assertAllowedIpcSender(event);
+    return connectionStore?.getReconnectHint() ?? null;
+  });
+
   ipcMain.handle(
     'misskey:test-connection',
     async (event, payload: { serverUrl?: unknown; apiToken?: unknown }) => {
@@ -208,44 +240,24 @@ void app.whenReady().then(async () => {
     'misskey:connect',
     async (event, payload: { serverUrl?: unknown; apiToken?: unknown }) => {
       assertAllowedIpcSender(event);
-      if (!connectionStore) {
-        throw new Error('Misskey connection store is not initialized.');
-      }
       const serverUrl = typeof payload?.serverUrl === 'string' ? payload.serverUrl : '';
       const apiToken = typeof payload?.apiToken === 'string' ? payload.apiToken : '';
-      const verified = await verifyMisskeyServerConnection({ serverUrl, apiToken });
-      const saved = await connectionStore.save({
-        serverUrl: verified.serverUrl,
-        apiToken,
-        instanceName: verified.instanceName,
-        serverVersion: verified.serverVersion,
-        maxNoteTextLength: verified.maxNoteTextLength,
-        userId: verified.userId,
-        username: verified.username,
-        userDisplayName: verified.userDisplayName,
-        avatarUrl: verified.avatarUrl,
-      });
-      const pub = toPublicConnectionProfile(saved);
-      return {
-        ...pub,
-        proxyBaseUrl: encodeMisskeyProxyBaseUrl(pub.serverUrl, renderer.origin),
-      };
+      return connectionMutations.connect({ serverUrl, apiToken });
     },
   );
 
   ipcMain.handle('misskey:disconnect', async (event) => {
     assertAllowedIpcSender(event);
-    await connectionStore?.clear();
-    return { ok: true };
+    return connectionMutations.disconnect();
   });
 
   ipcMain.handle('misskey:list-drafts', async (event) => {
     assertAllowedIpcSender(event);
-    const activeOrigin = connectionStore?.get()?.serverOrigin;
-    if (!activeOrigin || !draftStore) {
+    const active = connectionStore?.get();
+    if (!active || !draftStore) {
       return [];
     }
-    return draftStore.list(activeOrigin);
+    return draftStore.list(active.serverOrigin, active.userId);
   });
 
   ipcMain.handle(
@@ -273,6 +285,7 @@ void app.whenReady().then(async () => {
       }
       return draftStore.add({
         serverOrigin: active.serverOrigin,
+        userId: active.userId,
         text,
         cw: typeof payload?.cw === 'string' ? payload.cw : null,
         visibility: (typeof payload?.visibility === 'string'
@@ -287,11 +300,15 @@ void app.whenReady().then(async () => {
 
   ipcMain.handle('misskey:delete-draft', async (event, payload: { id?: unknown }) => {
     assertAllowedIpcSender(event);
+    const active = connectionStore?.get();
     const id = typeof payload?.id === 'string' ? payload.id.trim() : '';
-    if (!id || !draftStore) {
+    if (!active || !id || !draftStore) {
       return { ok: false };
     }
-    const removed = await draftStore.remove(id);
+    const removed = await draftStore.remove(id, {
+      serverOrigin: active.serverOrigin,
+      userId: active.userId,
+    });
     return { ok: removed };
   });
 
@@ -310,7 +327,11 @@ void app.whenReady().then(async () => {
       }
       return handleMisskeyProxyRequest(request, {
         allowlist,
-        getApiTokenForOrigin: (origin) => connectionStore?.getApiTokenForOrigin(origin) ?? null,
+        getApiTokenForOrigin: (origin, connectionId) =>
+          connectionStore?.getApiTokenForOrigin(origin, connectionId) ?? null,
+        getActiveConnectionId: () => connectionStore?.getActiveConnectionId() ?? null,
+        getActiveServerBasePath: (origin) =>
+          connectionStore?.getBasePathnameForOrigin(origin) ?? null,
         rendererOrigin: renderer.origin,
       });
     }
@@ -340,6 +361,9 @@ void app.whenReady().then(async () => {
     try {
       requestedPath = decodeURIComponent(url.pathname);
     } catch {
+      return new Response(null, { status: 400 });
+    }
+    if (requestedPath.includes('\0')) {
       return new Response(null, { status: 400 });
     }
     const resolvedFile = path.resolve(baseDir, `.${requestedPath}`);
@@ -375,8 +399,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   quitting = true;
-  companion?.stop();
-  companion = undefined;
+  sessionLifecycle?.stopActiveCompanion();
 });
 
 async function createMainWindow(): Promise<void> {

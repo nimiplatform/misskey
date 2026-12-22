@@ -2,7 +2,6 @@ schema_version: 2
 manifest_role: submitted-input
 profile: standalone
 app_id: io.github.nimiplatform.misskey
-public_slug: misskey
 carriers:
   - native
 surface_tone: auto
@@ -27,13 +26,13 @@ storage_policy:
   kind: app-owned-os-storage
   os_storage_disclosure:
     - path_pattern: Electron userData within the Nimi host profile (misskey-companion/connection.json)
-      purpose: Stores your configured Misskey instance URL, instance metadata (version, maxNoteTextLength), verified account summary, and API Bearer token (encrypted with Electron safeStorage when available, or owner-only 0600 file fallback) used solely by the scoped main-process proxy
+      purpose: Stores your configured Misskey instance URL, instance metadata (version, maxNoteTextLength), verified account summary, and Electron safeStorage-encrypted API Bearer token (never written in plaintext to disk or localStorage; if OS encryption is unavailable, the token stays in memory for the current session only, and any legacy plaintext token is purged automatically; written atomically with 0600 permissions) used solely by the scoped main-process proxy
       expected_size_band: Under 64 KiB
     - path_pattern: Electron userData within the Nimi host profile (misskey-companion/proxy-allowlist.json)
       purpose: Machine-local allowlist restricting the main-process Misskey proxy strictly to your configured HTTP/HTTPS Misskey server origin
       expected_size_band: Under 64 KiB
     - path_pattern: Electron userData within the Nimi host profile (misskey-companion/drafts.json)
-      purpose: Stores locally staged note drafts saved by you or created via the fediverse.create_draft cross-app integration before explicit user review and publishing
+      purpose: Stores locally staged note drafts scoped per Misskey instance origin and authenticated account, saved by you or created via the fediverse.create_draft cross-app integration before explicit user review and publishing (never auto-published)
       expected_size_band: Under 1 MiB
 local_development:
   electron:

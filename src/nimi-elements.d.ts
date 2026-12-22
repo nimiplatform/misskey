@@ -4,6 +4,18 @@ import type {
 } from '@nimiplatform/app-shell';
 import type { MisskeyNoteVisibility } from '@/api/misskey-client';
 
+export type MisskeyReconnectReason =
+  | 'legacy-plaintext-purged'
+  | 'encryption-unavailable'
+  | 'session-only-reconnect';
+
+export interface MisskeyHostReconnectHint {
+  readonly serverUrl: string;
+  readonly instanceName: string | null;
+  readonly username: string | null;
+  readonly reason: MisskeyReconnectReason;
+}
+
 export interface MisskeyHostConnectionInfo {
   readonly serverUrl: string;
   readonly serverOrigin: string;
@@ -15,6 +27,8 @@ export interface MisskeyHostConnectionInfo {
   readonly userDisplayName: string | null;
   readonly avatarUrl: string | null;
   readonly connectedAt: string;
+  readonly connectionId: string;
+  readonly sessionOnly: boolean;
   readonly proxyBaseUrl: string;
 }
 
@@ -33,6 +47,7 @@ export interface MisskeyHostVerifiedInfo {
 export interface MisskeyHostDraft {
   readonly id: string;
   readonly serverOrigin: string;
+  readonly userId: string | null;
   readonly text: string;
   readonly cw: string | null;
   readonly visibility: MisskeyNoteVisibility;
@@ -44,6 +59,7 @@ export interface MisskeyHostDraft {
 
 export interface MisskeyNimiHostBridge {
   readonly getConnection: () => Promise<MisskeyHostConnectionInfo | null>;
+  readonly getReconnectHint?: () => Promise<MisskeyHostReconnectHint | null>;
   readonly testConnection: (payload: {
     readonly serverUrl: string;
     readonly apiToken: string;

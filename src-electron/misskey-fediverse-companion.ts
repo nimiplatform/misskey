@@ -4,6 +4,7 @@ import {
   encodeMisskeyProxyBaseUrl,
   handleMisskeyProxyRequest,
   INTERNAL_MISSKEY_COMPANION_ORIGIN,
+  MISSKEY_CONNECTION_ID_HEADER,
   type MisskeyConnectionStore,
   type MisskeyDraftStore,
   type MisskeyNoteVisibility,
@@ -297,13 +298,17 @@ export class MisskeyFediverseCompanion {
         headers: {
           accept: 'application/json',
           'content-type': 'application/json',
+          [MISSKEY_CONNECTION_ID_HEADER]: connection.connectionId,
         },
         body: JSON.stringify(payload),
       });
       return handleMisskeyProxyRequest(req, {
         allowlist: this.allowlist,
         fetchImpl: this.fetchImpl,
-        getApiTokenForOrigin: (origin) => this.connectionStore.getApiTokenForOrigin(origin),
+        getApiTokenForOrigin: (origin, connectionId) =>
+          this.connectionStore.getApiTokenForOrigin(origin, connectionId),
+        getActiveConnectionId: () => this.connectionStore.getActiveConnectionId(),
+        getActiveServerBasePath: (origin) => this.connectionStore.getBasePathnameForOrigin(origin),
         rendererOrigin: INTERNAL_MISSKEY_COMPANION_ORIGIN,
         signal,
         timeoutMs: 20_000,
@@ -499,6 +504,7 @@ export class MisskeyFediverseCompanion {
         // Stage locally in userData/misskey-companion/drafts.json — NEVER auto-publish!
         const draft = await this.draftStore.add({
           serverOrigin: connection.serverOrigin,
+          userId: connection.userId,
           text,
           cw,
           visibility,
