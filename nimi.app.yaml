@@ -53,7 +53,7 @@ build:
       build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
-  content_descriptors: []
+  content_descriptors: [unmoderated-shared-content]
   ai:
     direct_interaction: true
     interaction_notice: present
