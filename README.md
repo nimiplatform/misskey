@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [misskey-dev/misskey](https://github.com/misskey-dev/misskey)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/misskey/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 # Misskey — Real Fediverse Companion (Nimi Desktop)
 
 A native Electron desktop companion for your own [Misskey](https://github.com/misskey-dev/misskey), Sharkey, or Firefish-compatible Fediverse instance over the official Misskey RPC-style REST API (`/api/*`, Bearer token auth).
